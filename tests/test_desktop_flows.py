@@ -1,0 +1,470 @@
+"""Real Qt interactions using the bundled demo and deterministic job responses."""
+
+from __future__ import annotations
+
+import os
+import time
+from copy import deepcopy
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QPushButton
+
+from app import config
+from app.analysis import mod_filter
+from app.analysis.pipeline import analyze
+from app.demo import load_demo_bundle
+from desktop import i18n, theme
+from desktop.app import create_application
+from desktop.main_window import MainWindow
+from desktop.mod_dialog import ModFilterDialog
+from desktop.navigation import player_name
+from desktop.setup_dialog import SetupDialog
+
+
+@pytest.fixture(scope="module")
+def qt():
+    return create_application(["interaction-tests"])
+
+
+@pytest.fixture(scope="module")
+def analysis():
+    return analyze(load_demo_bundle(), engine_version="demo", algorithm_epoch="test", demo=True)
+
+
+class FakeApi:
+    def __init__(self, payload):
+        self.settings = config.Settings(_env_file=None)
+        self.api_configured = False
+        self.payload = payload
+        self.submitted = []
+        self.jobs = {}
+        self.players = []
+        self.local_error = False
+        self.fresh = False
+        self.problem = None
+
+    def meta(self):
+        return {"api_configured": self.api_configured, "demo_available": True}
+
+    def setup_status(self):
+        return {
+            "api_configured": self.api_configured,
+            "version": "test",
+            "settings_file": "settings.json",
+            "lazer": {"path": "/client.realm", "available": True},
+            "stable": {"path": "/stable", "available": False},
+            "engine_ready": True,
+        }
+
+    def bind_api(self, client_id, secret):
+        if client_id != "123" or secret != "test-secret":
+            raise ValueError("invalid credentials")
+        self.api_configured = True
+        return {"ok": True}
+
+    def local_players(self):
+        return self.players
+
+    def local_plan(self, mode, player):
+        return {"fresh": self.fresh, "cached": self.fresh, "problem": self.problem}
+
+    def local_payload(self, mode, player):
+        if self.local_error:
+            raise ValueError("missing results")
+        profile = next(p for p in self.players if str(p["id"]) == player)
+        result = deepcopy(self.payload)
+        result["meta"].update(local=True, demo=False, mode=mode, player=profile)
+        result["user"].update(profile)
+        return result
+
+    def start_local_import(self, player):
+        return self.submit(("local", player))
+
+    def start_analysis(self, name, *, demo, refresh):
+        return self.submit((name, demo))
+
+    def submit(self, key):
+        self.submitted.append(key)
+        job_id = str(len(self.submitted))
+        self.jobs[job_id] = {"status": "running", "progress": 0.3, "message": "准备中"}
+        return {"job_id": job_id}
+
+    def job(self, job_id):
+        return self.jobs[job_id]
+
+    def player_payload(self, name):
+        data = deepcopy(self.payload)
+        data["user"]["username"] = name
+        return data
+
+    def player_mod_filter(self, name, include, exclude, platform):
+        return mod_filter.compute(
+            self.payload["score_index"],
+            include.split(","),
+            exclude.split(","),
+            platform=platform,
+        )
+
+
+@pytest.fixture
+def window(qt, analysis, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    i18n.set_language("zh_CN")
+    theme.set_theme("dark")
+    qt.setStyleSheet(theme.qss())
+    win = MainWindow(FakeApi(analysis))
+    win.resize(1040, 675)
+    win.show()
+    win.activateWindow()
+    qt.processEvents()
+    yield win
+    win.close()
+    win.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qt.processEvents()
+    i18n.set_language("zh_CN")
+    theme.set_theme("dark")
+    qt.setStyleSheet(theme.qss())
+
+
+def wait_until(condition, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert condition()
+
+
+def submit(win, user):
+    win.user_input.setText(user)
+    QTest.keyClick(win.user_input, Qt.Key.Key_Return)
+
+
+def show_demo(win):
+    win.demo_button.click()
+    win.api.jobs["1"] = {"status": "done"}
+    win._poll_job()
+    QTest.qWait(30)
+    assert win.stack.currentWidget() is win.dashboard_page
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" @Player Name ", "Player Name"),
+        ("12345", "12345"),
+        ("https://osu.ppy.sh/users/12345/osu?x=1#top", "12345"),
+        ("osu.ppy.sh/u/Some%20Player", "Some Player"),
+        ("@", ""),
+        (" ", ""),
+        ("https://example.org/u/3", ""),
+        ("../bad", ""),
+    ],
+)
+def test_player_input(raw, expected):
+    assert player_name(raw) == expected
+
+
+def test_home_validation_and_setup_continuation(window, qt):
+    win = window
+    assert qt.activeModalWidget() is None
+    submit(win, "  @ ")
+    assert win.stack.currentWidget() is win.home_page
+    assert win.user_input.hasFocus()
+    assert not win.api.submitted
+    submit(win, "@Alice")
+    assert win.setup_link.isVisible()
+    assert win.user_input.text() == "@Alice"
+
+    # Exercise the same continuation as clicking the link without blocking on
+    # the real network. The fake provider validates the values on a worker.
+    def fill():
+        dlg = qt.activeModalWidget()
+        dlg.client_id.setText("123")
+        dlg.client_secret.setText("test-secret")
+        dlg.save_button.click()
+        QTimer.singleShot(2000, dlg, dlg.reject)
+
+    QTimer.singleShot(20, fill)
+    win.setup_link.click()
+    assert win.api.submitted == [("Alice", False)]
+    assert win.stack.currentWidget() is win.loading_page
+    assert win.close_button.isVisible()
+
+
+def test_setup_invalid_credentials_keep_dialog_available(window):
+    dlg = SetupDialog(window, window.api)
+    dlg.show()
+    dlg.client_id.setText("bad")
+    dlg.client_secret.setText("secret")
+    dlg.save_button.click()
+    assert not dlg._busy and "数字" in dlg.message.text()
+    dlg.client_id.setText("123")
+    dlg.save_button.click()
+    assert not dlg.save_button.isEnabled()
+    wait_until(lambda: not dlg._busy)
+    assert dlg.isVisible() and "invalid credentials" in dlg.message.text()
+    dlg.reject()
+    assert not dlg.client_secret.text()
+
+
+def test_background_completion_does_not_steal_focus_or_duplicate_work(window):
+    win = window
+    win.api.api_configured = True
+    submit(win, "First")
+    win.close_button.click()
+    submit(win, "@first")
+    assert len(win.api.submitted) == 1
+    win.close_button.click()
+    submit(win, "Second")
+    win.api.jobs["1"] = {"status": "done"}
+    win._poll_job()
+    assert win.stack.currentWidget() is win.loading_page
+    assert "Second" in win.loading_title.text()
+    win._set_language("en")
+    assert win.progress.value() == 30
+    win.api.jobs["2"] = {"status": "done"}
+    win._poll_job()
+    assert win.current_user == "Second"
+    win.close_button.click()
+    assert win.user_input.text() == "Second"
+    win.activity_buttons["api:first"].click()
+    assert win.current_user == "First"
+    assert len(win.api.submitted) == 2
+
+
+def test_poll_reconnect_and_retry_are_different_actions(window, monkeypatch):
+    win = window
+    win.demo_button.click()
+    with monkeypatch.context() as patch:
+
+        def fail(_):
+            raise OSError("temporary")
+
+        patch.setattr(win.api, "job", fail)
+        for _ in range(3):
+            win._poll_job()
+    assert win.stack.currentWidget() is win.error_page
+    win.retry_button.click()
+    assert len(win.api.submitted) == 1
+    win.api.jobs["1"] = {"status": "failed", "error": "analysis stopped"}
+    win._poll_job()
+    assert win.error_label.text() == "analysis stopped"
+    win.retry_button.click()
+    assert len(win.api.submitted) == 2
+    win.close_button.click()
+    win.api.jobs["2"] = {"status": "done"}
+    win._poll_job()
+    assert win.stack.currentWidget() is win.home_page
+    win.activity_buttons["demo"].click()
+    assert win.current_user == "demo_player"
+
+
+def test_pointer_sort_search_rank_and_keyboard_round_trip(window):
+    win = window
+    show_demo(win)
+    assert win.isActiveWindow()
+    QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+    QTest.qWait(30)
+    assert win.map_search.hasFocus()
+    header = win.top_table.horizontalHeader()
+    x = header.sectionViewportPosition(6) + header.sectionSize(6) // 2
+    point = header.viewport().rect().center()
+    point.setX(x)
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    assert win._sort_dir == 1
+    plays = win._sorted_top_plays()
+    assert plays[0]["pp"] < plays[-1]["pp"]
+    assert win.top_table.item(0, 0).text() == str(plays[0]["position"])
+    win.map_search.setFocus()
+    win.map_search.setText("no such beatmap")
+    assert win.map_empty.isVisible()
+    QTest.keyClick(win.map_search, Qt.Key.Key_Escape)
+    assert not win.map_search.text()
+    win.map_search.setText("QUAver Crescendo")
+    assert win.map_count.text() == "4 / 32"
+    win.columns_button.click()
+    assert not win.top_table.isColumnHidden(10)
+    QTest.keyClick(win, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier)
+    assert win.stack.currentWidget() is win.home_page
+    win.activity_buttons["previous"].click()
+    QTest.qWait(40)
+    assert win.map_search.text() == "QUAver Crescendo"
+    assert win._sort_dir == 1
+    assert win.nav_buttons["top"].isChecked()
+
+
+def test_mod_draft_apply_cancel_and_reset(window, qt):
+    win = window
+    show_demo(win)
+
+    def apply():
+        dlg = qt.activeModalWidget()
+        dlg.platform_buttons["stable"].click()
+        dlg._picks["HD"]["out"].click()
+        dlg._picks["HD"]["in"].click()
+        dlg.apply_button.click()
+        QTimer.singleShot(2000, dlg, dlg.reject)
+
+    QTimer.singleShot(10, apply)
+    win.filter_button.click()
+    assert win.filter_result["include"] == ["HD"]
+    assert not win.filter_result["exclude"]
+    assert win.filter_result["platform"] == "stable"
+    assert win.filter_result["counts"]["matched"] == 14
+    previous = win.filter_result
+    draft = {}
+
+    def cancel():
+        dlg = qt.activeModalWidget()
+        draft["restore"] = (
+            dlg.platform_buttons["stable"].isChecked() and dlg._picks["HD"]["in"].isChecked()
+        )
+        dlg.clear_button.click()
+        draft["reset"] = (
+            dlg.platform_buttons["all"].isChecked() and not dlg._picks["HD"]["in"].isChecked()
+        )
+        dlg.reject()
+
+    QTimer.singleShot(10, cancel)
+    win.filter_button.click()
+    assert all(draft.values()) and len(draft) == 2
+    assert win.filter_result is previous
+    win._toggle_theme()
+    win._set_language("en")
+    QTest.qWait(40)
+    assert win.filter_result is previous and win.nav_buttons["filter"].isVisible()
+    win._clear_filter()
+    assert win.filter_result is None and not win.mod_include
+    assert not win.nav_buttons["filter"].isVisible()
+
+
+def test_failed_filter_keeps_draft_and_allows_platform_only(window):
+    def error(*args):
+        raise ValueError("read failed")
+
+    dlg = ModFilterDialog(window, {"pool_platforms": {"stable": 1}}, query=error)
+    dlg.show()
+    assert not dlg.platform_buttons["lazer"].isEnabled()
+    dlg.platform_buttons["stable"].click()
+    dlg.apply_button.click()
+    wait_until(lambda: dlg.message.isVisible())
+    assert dlg.isVisible() and "read failed" in dlg.message.text()
+    assert dlg.platform_buttons["stable"].isChecked()
+    assert not dlg.platform_buttons["lazer"].isEnabled()
+    dlg.query = lambda *args: {"counts": {"matched": 1}}
+    dlg.apply_button.click()
+    wait_until(lambda: not dlg.isVisible())
+    assert dlg.result() == QDialog.DialogCode.Accepted
+
+
+def test_local_preflight_first_import_and_scope_isolation(window):
+    win = window
+    win.api.problem = "missing_realm"
+    win.local_button.click()
+    assert win.stack.currentWidget() is win.error_page
+    assert win.error_settings.isVisible() and not win.api.submitted
+    win.api.problem = None
+    win.retry_button.click()
+    assert win.api.submitted == [("local", None)]
+    win.api.players = [{"id": 1, "username": "One"}, {"id": 2, "username": "Two"}]
+    win.api.jobs["1"] = {"status": "done"}
+    win._poll_job()
+    assert win.current_user == "One"
+    win.mod_include = ["HD"]
+    win.filter_result = {"include": ["HD"]}
+    win.mode_group.buttons()[1].click()
+    assert win.local_mode == "all"
+    assert not win.mod_include and win.filter_result is None
+    win.api.local_error = True
+    win._switch_local_player(1)
+    assert win.local_player == 1
+    win.previous_button.click()
+    assert win.current_user == "One" and win.player_combo.currentData() == 1
+    win.api.local_error = False
+    win._switch_local_player(1)
+    assert win.current_user == "Two" and win.local_mode == "all"
+    win.api.fresh = True
+    win.close_button.click()
+    win.local_button.click()
+    assert win.current_user == "Two" and len(win.api.submitted) == 1
+    win._refresh_current()
+    assert win.api.submitted[-1] == ("local", 2)
+    win.api.jobs["2"] = {"status": "failed", "message": "请重试", "error": "Traceback" * 200}
+    win._poll_job()
+    assert win.stack.currentWidget() is win.error_page
+    assert win.error_label.text() == "请重试" and win.cache_button.isVisible()
+    assert not win.error_detail_box.isVisible()
+    win.details_toggle.click()
+    assert win.error_detail_box.toPlainText() == "Traceback" * 200
+    assert win.error_detail_box.isVisible()
+    win.cache_button.click()
+    assert win.current_user == "Two"
+    win._switch_local_player(win.player_combo.count() - 1)
+    assert win.api.submitted[-1] == ("local", None)
+
+
+def test_local_folder_picker_cancel_and_change(window, monkeypatch):
+    changed = []
+    window.api.set_local_directory = lambda *args: changed.append(args)
+    dlg = SetupDialog(window, window.api, local_first=True)
+    dlg.show()
+    assert dlg.api_form.isHidden() and dlg.save_button.isHidden()
+    folder = next(
+        b for b in dlg.findChildren(QPushButton) if b.accessibleName() == "lazer 选择目录"
+    )
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: "")
+    folder.click()
+    assert not changed
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: "/new osu")
+    folder.click()
+    assert changed == [("lazer", "/new osu")]
+    assert dlg.message.isVisible()
+    dlg.api_toggle.click()
+    assert dlg.api_form.isVisible() and dlg.save_button.isVisible()
+    dlg.client_secret.setText("temporary")
+    dlg.api_toggle.click()
+    assert dlg.client_secret.text() == ""
+    dlg.reject()
+
+
+def test_new_folder_ignores_old_player_and_reloads_index(window):
+    window.api.players = [{"id": 7, "username": "Old"}]
+    window.api.local_plan = lambda *_: dict(fresh=False, cached=True, rescan=True, problem=None)
+    window.local_button.click()
+    assert window.api.submitted == [("local", None)]
+    window.api.players = [{"id": 9, "username": "New"}]
+    window.api.jobs["1"] = {"status": "done"}
+    window._poll_job()
+    assert window.current_user == "New" and window.local_player == 9
+
+
+def test_sort_moves_existing_links_and_resizes_columns(window):
+    win = window
+    win.resize(900, 610)
+    show_demo(win)
+    assert win.top_table.isColumnHidden(10)
+    assert win.top_table.horizontalScrollBar().maximum() == 0
+    links = {
+        win.top_table.item(i, 0).text(): win.top_table.cellWidget(i, 1)
+        for i in range(win.top_table.rowCount())
+    }
+    win.map_search.setText("quaver")
+    win._on_top_header_click(3)
+    for i, row in enumerate(win._sorted_top_plays()):
+        cell = win.top_table.cellWidget(i, 1)
+        assert cell is links[str(row["position"])]
+        assert row["title"] in cell.findChild(QLabel).toolTip()
+        assert win.top_table.isRowHidden(i) == ("quaver" not in win._map_index[i])
+    win.resize(1500, 800)
+    QTest.qWait(30)
+    assert not win.top_table.isColumnHidden(10)
+    win._on_top_header_click(10)
+    win.columns_button.click()
+    assert win.top_table.isColumnHidden(11)
+    assert not win.top_table.isColumnHidden(10)

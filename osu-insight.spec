@@ -45,7 +45,7 @@ hiddenimports += collect_submodules("desktop")
 
 import certifi  # noqa: E402
 
-datas.append((str(Path(certifi.where()).parent), "certifi"))
+datas.append((certifi.where(), "certifi"))
 
 a = Analysis(
     [str(root / "run_app.py")],

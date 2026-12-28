@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 import logging
-import sys
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -11,9 +9,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app import services
 from app import setup as setup_state
-from app.config import APP_VERSION, ROOT, save_settings, settings
+from app.config import ROOT, save_settings, settings
 from app.db import Database
-from app.demo import DEMO_USER_ID
 from app.jobs import JobManager
 from app.osu.auth import OsuApiError, OsuAuthError, OsuNotFound
 from app.osu.client import OsuClient
@@ -120,8 +117,7 @@ async def analyze_player(
     is_demo = demo or user.lower() in {"demo", "demo_player"}
     if not is_demo and not request.app.state.client.configured:
         raise OsuAuthError(
-            "未配置 OSU_CLIENT_ID / OSU_CLIENT_SECRET。"
-            "可以先点「加载演示数据」，或把 OAuth 凭据写入 .env 后重启。"
+            "搜索在线玩家需要绑定 osu! API。请打开「设置」绑定，或先查看演示。"
         )
     if not refresh:
         existing = request.app.state.db.find_user(user)
@@ -183,6 +179,14 @@ async def local_analysis(
 ) -> dict:
     try:
         return services.local_payload(mode, player)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/local/plan")
+async def local_plan(mode: str = "official", player: str | None = None) -> dict:
+    try:
+        return services.local_plan(mode, player)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 

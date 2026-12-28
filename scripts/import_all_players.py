@@ -31,7 +31,7 @@ sys.path.insert(0, str(ROOT))
 from app.config import ROOT as HOME  # noqa: E402
 
 ROOT = HOME
-IMPORT = ROOT / "scripts" / "import_lazer.py"
+IMPORT = Path(__file__).resolve().with_name("import_lazer.py")
 PLAYERS_DIR = ROOT / "data" / "local_players"
 INDEX = ROOT / "data" / "local_players.json"
 DATA = ROOT / "data"
@@ -170,7 +170,6 @@ def main() -> int:
 
         official = read_json(official_path)
         all_result = read_json(all_path)
-        info = read_json(player_path) if player_path.exists() else {}
 
         target = PLAYERS_DIR / str(user_id)
         target.mkdir(parents=True, exist_ok=True)
@@ -233,7 +232,9 @@ def main() -> int:
         index = list(merged.values())
 
     index.sort(key=lambda item: item.get("total_scores") or 0, reverse=True)
-    INDEX.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending = INDEX.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.replace(INDEX)
 
     # Keep the root files pointing at the most active player for backwards compatibility.
     default = index[0]

@@ -201,15 +201,10 @@ QFrame#localBanner {{
   border: 1px solid {rgba(p['BLUE'], 0.35)};
   border-radius: 12px;
 }}
-QFrame#demoBanner {{
-  background: {rgba(p['YELLOW'], 0.08)};
-  border: 1px solid {rgba(p['YELLOW'], 0.35)};
-  border-radius: 12px;
-}}
 QFrame#warnCard {{ border-color: {rgba(p['YELLOW'], 0.40)}; }}
 QFrame#segmented {{
   border: 1px solid {p['LINE']};
-  border-radius: 999px;
+  border-radius: 10px;
   background: transparent;
 }}
 QFrame#distPanel {{
@@ -239,14 +234,6 @@ QLabel {{ background: transparent; }}
 QLabel[role="muted"] {{ color: {p['MUTED']}; font-size: 12px; }}
 QLabel[role="tiny"] {{ color: {p['MUTED']}; font-size: 12px; }}
 QLabel[role="brand"] {{ font-size: 18px; font-weight: 800; }}
-QLabel[role="brandBadge"] {{
-  color: {p['MUTED']};
-  font-size: 10px;
-  font-weight: 700;
-  border: 1px solid {p['LINE']};
-  border-radius: 999px;
-  padding: 1px 6px;
-}}
 QLabel[role="cardTitle"] {{ color: {p['TEXT']}; font-size: 16px; font-weight: 700; }}
 QLabel[role="metricTitle"] {{ color: {p['TEXT']}; font-size: 11px; font-weight: 500; }}
 QLabel[role="metricValue"] {{ color: {p['TEXT']}; font-size: 19px; font-weight: 750; }}
@@ -274,6 +261,7 @@ QLineEdit, QComboBox {{
   padding: 9px 12px;
   color: {p['TEXT']};
   selection-background-color: {p['SELECTION']};
+  selection-color: {p['TEXT']};
 }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {rgba(p['PINK'], 0.65)}; }}
 QLineEdit#homeInput {{ padding: 14px 18px; border-radius: 12px; font-size: 15px; }}
@@ -363,7 +351,7 @@ QPushButton[role="icon"]:hover, QPushButton[role="closeBig"]:hover {{
   background: {rgba(p['PINK'], 0.10)};
 }}
 QPushButton[role="segment"] {{
-  border-radius: 999px;
+  border-radius: 8px;
   padding: 4px 10px;
   font-size: 12px;
   border-color: transparent;
@@ -409,16 +397,35 @@ QPushButton[role="platform"] {{
   background: {p['METRIC_BG']};
 }}
 QPushButton[role="platform"]:hover {{ border-color: {p['PINK']}; color: {p['PINK_SOFT']}; }}
-QPushButton[role="platformPrimary"] {{
-  padding: 12px 10px;
-  border-radius: 10px;
-  font-weight: 700;
-  font-size: 13px;
-  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {p['PINK']}, stop:1 #ff4f96);
-  border: 1px solid transparent;
-  color: #170a10;
+QPushButton[role="platform"]:checked {{
+  background: {rgba(p['BLUE'], 0.12)};
+  border-color: {p['BLUE']};
+  color: {p['BLUE']};
 }}
-QPushButton[role="platformPrimary"]:hover {{ background: #ff7ab5; }}
+QFrame#sectionBar {{ background: {p['PANEL_DARK']}; border-bottom: 1px solid {p['LINE']}; }}
+QPushButton[role="nav"], QPushButton[role="inline"] {{
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  color: {p['MUTED']};
+}}
+QPushButton[role="inline"] {{ color: {p['PINK_SOFT']}; }}
+QPushButton[role="nav"]:hover {{ color: {p['TEXT']}; background: {p['HOVER_BG']}; }}
+QPushButton[role="nav"]:checked {{
+  color: {p['PINK_SOFT']};
+  background: {rgba(p['PINK'], 0.12)};
+}}
+QPushButton[role="activity"] {{
+  color: {p['BLUE']};
+  font-size: 13px;
+  background: {rgba(p['BLUE'], 0.06)};
+  border-color: {rgba(p['BLUE'], 0.24)};
+  padding: 5px 12px;
+}}
+QPushButton[role="activity"]:hover {{ background: {rgba(p['BLUE'], 0.14)}; }}
+QPushButton:focus, QPushButton[role]:focus {{ border-color: {p['PINK_SOFT']}; }}
 QPushButton:disabled {{ color: {p['MUTED_DARK']}; border-color: {p['LINE']}; }}
 
 QMenu {{

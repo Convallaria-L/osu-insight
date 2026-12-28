@@ -16,6 +16,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -94,12 +95,15 @@ def download_map(beatmap_id: int) -> Path | None:
         return None
 
     MAP_CACHE.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(".osu.part")
+    # Two background analyses can be resolving the same map simultaneously.
+    temp = target.with_suffix(f".{uuid4().hex}.part")
     try:
         temp.write_bytes(content)
         temp.replace(target)
     except OSError:
-        return None
+        return cached_map(beatmap_id)
+    finally:
+        temp.unlink(missing_ok=True)
     return target
 
 

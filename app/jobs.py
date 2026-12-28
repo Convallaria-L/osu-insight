@@ -12,8 +12,8 @@ import uuid
 from pathlib import Path
 
 from app.analysis.pipeline import analyze
-from app.bridge import bridge_available
 from app.analysis.pp_components import enrich_bundle_pp_components
+from app.bridge import bridge_available
 from app.config import ROOT, Settings
 from app.db import Database
 from app.demo import load_demo_bundle
@@ -22,7 +22,7 @@ from app.osu.client import OsuClient
 
 log = logging.getLogger("osu_insight.jobs")
 
-LOCAL_IMPORT = ROOT / "scripts" / "import_all_players.py"
+LOCAL_IMPORT = Path(__file__).resolve().parents[1] / "scripts" / "import_all_players.py"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
@@ -86,15 +86,23 @@ async def analyze_process(
             # speed/reading/...) in the same pass that computes pp components.
             # Use that instead of up to 200 extra API attribute requests.
             use_bridge_attributes = bridge_available()
+
+            def fetch_progress(pct: float, message: str) -> None:
+                # fetch_bundle reports 100% for its own phase. Calculations
+                # and persistence still have to run before the result is ready.
+                end = 0.36 if use_bridge_attributes else 0.60
+                progress(pct * end, "成绩读取完成" if pct >= 1 else message)
+
             bundle = await fetch_bundle(
                 client,
                 db,
                 username,
                 engine_version=engine_version,
-                progress=progress,
+                progress=fetch_progress,
                 fetch_attributes=not use_bridge_attributes,
             )
-            progress(0.45, "计算官方 pp 分量（首次可能下载谱面）")
+            if use_bridge_attributes:
+                progress(0.38, "计算官方 pp 分量（首次可能下载谱面）")
             await asyncio.to_thread(enrich_bundle_pp_components, bundle, progress)
             # Bridge-resolved maps normally supply stars/aim/speed/reading.
             # Fetch API attributes only for rows where the bridge had no map
@@ -107,15 +115,18 @@ async def analyze_process(
                 progress=progress,
             )
 
-        db.upsert_user(bundle.user)
-        db.add_snapshot(bundle.user)
-
+        # The API ingestion phase has already written the user and snapshot.
+        if demo:
+            db.upsert_user(bundle.user)
+            db.add_snapshot(bundle.user)
+        progress(0.72, "汇总成绩与技能分布")
         result = analyze(
             bundle,
             engine_version=engine_version,
             algorithm_epoch=settings.algorithm_epoch,
             demo=demo,
         )
+        progress(0.94, "保存分析结果")
         db.save_analysis(int(bundle.user["id"]), "profile", engine_version, result)
         db.update_job(
             job_id,
@@ -133,6 +144,22 @@ async def analyze_process(
                 await client.close()
             except Exception:  # noqa: BLE001 - best effort
                 pass
+
+
+def local_import_hint(detail: str) -> str:
+    """Keep the full diagnostic in error and the suggested next step in message."""
+    text = detail.casefold()
+    if "returned 0 scores" in text or "realm schema" in text:
+        return "无法读取 lazer 成绩。请检查游戏目录和 pp 引擎版本。"
+    if "无法复制 client.realm" in text or "winerror 32" in text:
+        return "无法复制成绩库。请先退出 osu!lazer，再重试。"
+    if "no space left" in text or "winerror 112" in text:
+        return "磁盘空间不足。请清理空间后重试。"
+    if "no players found" in text or "not found in client.realm" in text:
+        return "没有找到对应玩家。请确认登录过 osu!lazer，并检查所选目录。"
+    if "client.realm not found" in text:
+        return "未找到 client.realm。请在设置里选择 lazer 数据目录，或先登录 osu!lazer 并游玩。"
+    return "本地成绩导入失败。请检查游戏目录与 pp 引擎，或展开详情查看日志。"
 
 
 def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
@@ -223,7 +250,7 @@ def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
         raise RuntimeError(last_error)
     except Exception as exc:  # noqa: BLE001 - surface to UI
         log.exception("local recompute %s failed", job_id)
-        db.update_job(job_id, status="failed", error=str(exc), message="失败")
+        db.update_job(job_id, status="failed", error=str(exc), message=local_import_hint(str(exc)))
 
 
 class JobManager:

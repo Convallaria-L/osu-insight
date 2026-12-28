@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using osu.Framework.Logging;
@@ -90,6 +91,16 @@ public static class Program
         Logger.Enabled = false;
         try
         {
+            // The desktop app reads redirected JSON as UTF-8, even when the
+            // current Windows console uses a legacy code page.
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            if (Console.IsOutputRedirected)
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
+            if (Console.IsErrorRedirected)
+                Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
+            if (args.Length == 0 && Console.IsInputRedirected)
+                Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8));
+
             if (args.Length >= 4 && args[0] == "--export-maps")
                 return exportMaps(args[1], args[2], args[3]);
 

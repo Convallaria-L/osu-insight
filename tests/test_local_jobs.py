@@ -45,3 +45,15 @@ def test_local_api_import_job_on_fresh_db(tmp_path, monkeypatch):
     assert job is not None and job["status"] == "done", job
     assert job["user_id"] is None
     assert calls and calls[0][1] == 38970666
+
+
+@pytest.mark.parametrize(("detail", "hint"), [
+    ("WinError 32: cannot open file", "退出 osu!lazer"),
+    ("client.realm returned 0 scores", "引擎版本"),
+    ("[WinError 112]", "磁盘空间"),
+    ("client.realm not found", "设置"),
+    ("player 123 not found in client.realm", "对应玩家"),
+    ("exit 1", "展开详情"),
+])
+def test_import_error_gives_specific_next_step(detail, hint):
+    assert hint in jobs.local_import_hint(detail)

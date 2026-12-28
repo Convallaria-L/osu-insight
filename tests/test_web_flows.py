@@ -1,0 +1,300 @@
+"""Browser regressions. Run with the optional 'webtest' extra and Edge or Chromium."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+import uvicorn
+
+from app import config, jobs, services
+from app import setup as setup_state
+from app.analysis.pipeline import analyze
+from app.demo import load_demo_bundle
+from app.main import app
+
+playwright = pytest.importorskip("playwright.sync_api")
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with playwright.sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except playwright.Error as exc:
+            if "Executable doesn't exist" not in str(exc):
+                raise
+            try:
+                browser = pw.chromium.launch(headless=True, channel="msedge")
+            except playwright.Error as edge:
+                if "not found" not in str(edge) and "doesn't exist" not in str(edge):
+                    raise
+                pytest.skip("Install Playwright Chromium or Microsoft Edge")
+        yield browser
+        browser.close()
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch, browser):
+    """Actual loopback server. No account, real score files or remote API calls."""
+    monkeypatch.setattr(config.settings, "osu_client_id", "")
+    monkeypatch.setattr(config.settings, "osu_client_secret", "")
+    monkeypatch.setattr(config.settings, "onboarded", False)
+    monkeypatch.setattr(config.settings, "database_path", str(tmp_path / "test.db"))
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "preferences.json")
+    for name in (
+        "LOCAL_PLAYERS_DIR",
+        "LOCAL_INDEX",
+        "LOCAL_ANALYSIS",
+        "LOCAL_OFFICIAL",
+        "LOCAL_ALL",
+        "LOCAL_PLAYER",
+        "RECONCILE_DIR",
+    ):
+        monkeypatch.setattr(services, name, tmp_path / getattr(services, name).name)
+    paths = {
+        "lazer": {"path": str(tmp_path / "client.realm"), "available": False},
+        "stable": {"path": str(tmp_path), "available": False},
+    }
+    monkeypatch.setattr(setup_state, "local_paths", lambda: paths)
+    monkeypatch.setattr(services, "bridge_available", lambda: True)
+    payload = analyze(load_demo_bundle(), engine_version="demo", algorithm_epoch="test", demo=True)
+    submitted = []
+    waiting = threading.Event()
+    real_analysis = jobs.analyze_process
+
+    async def verify(client_id, client_secret):
+        return (client_id == "123" and client_secret == "test-secret", "invalid")
+
+    async def analyze_player(db, settings, job_id, username, demo):
+        submitted.append(username)
+        if demo:
+            return await real_analysis(db, settings, job_id, username, demo)
+        if username == "Alice":
+            db.update_job(job_id, status="running", progress=0.25, message="Alice")
+            while not waiting.is_set():
+                await asyncio.sleep(0.02)
+        data = deepcopy(payload)
+        data["user"].update(username=username, id=42)
+        data["meta"]["demo"] = False
+        db.upsert_user(data["user"])
+        db.save_analysis(42, "profile", "test", data)
+        db.update_job(job_id, status="done", user_id=42, progress=1)
+
+    def fake_import(db, job_id, player_id):
+        submitted.append(("local", player_id))
+        players = [{"id": 1, "username": "One"}, {"id": 2, "username": "Two"}]
+        for player in players:
+            base = services.LOCAL_PLAYERS_DIR / str(player["id"])
+            base.mkdir(exist_ok=True, parents=True)
+            for mode in ("all", "official"):
+                data = deepcopy(payload)
+                data["user"].update(**player)
+                data["meta"].update(local=True, demo=False, player=player, mode=mode)
+                (base / f"{mode}.json").write_text(json.dumps(data), encoding="utf8")
+        services.LOCAL_INDEX.write_text(json.dumps(players), encoding="utf8")
+        db.update_job(job_id, status="done", progress=1)
+
+    monkeypatch.setattr(setup_state, "verify_credentials", verify)
+    monkeypatch.setattr(jobs, "analyze_process", analyze_player)
+    monkeypatch.setattr(jobs, "run_local_import", fake_import)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        page = browser.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error))
+        page.set_default_timeout(6000)
+        try:
+            assert server.started
+            page.goto(base)
+            page.wait_for_selector("#setup-link")
+            yield SimpleNamespace(
+                page=page, base=base, submitted=submitted, finish=waiting, paths=paths
+            )
+            assert not errors
+        finally:
+            waiting.set()
+            page.close()
+            server.should_exit = True
+            thread.join(timeout=5)
+
+
+def test_web_background_and_setup_continuation(site):
+    page = site.page
+    assert not page.locator("dialog[open]").count()
+    page.fill("#user-input", "@")
+    page.press("#user-input", "Enter")
+    assert page.is_visible("#home") and not site.submitted
+    page.fill("#user-input", "https://osu.ppy.sh/users/Alice/osu")
+    page.press("#user-input", "Enter")
+    page.click("#setup-link")
+    page.fill("#setup-client-id", "123")
+    page.fill("#setup-client-secret", "test-secret")
+    page.press("#setup-client-secret", "Enter")
+    page.wait_for_selector("#loading:visible")
+    page.click("#background")
+    assert page.input_value("#user-input").endswith("/Alice/osu")
+    page.click("#analyze-btn")
+    page.wait_for_selector("#loading:visible")
+    page.click("#close-view")
+    page.click("#demo-btn")
+    page.wait_for_selector("#dashboard:visible")
+    site.finish.set()
+    page.click("#close-view")
+    page.wait_for_selector('#activity button:has-text("查看结果")')
+    assert page.is_visible("#home")
+    assert site.submitted == ["Alice", "demo_player"]
+    page.click('#activity button:has-text("查看结果")')
+    assert page.inner_text("#player-name") == "Alice"
+    assert page.input_value("#setup-client-secret") == ""
+
+
+def test_web_filter_sort_history_and_narrow_layout(site):
+    page = site.page
+    page.goto(site.base + "/?user=demo_player")
+    page.wait_for_selector("#dashboard:visible")
+    page.click("#mod-filter-btn")
+    page.click('label:has(input[value="stable"])')
+    row = page.locator('.mod-row[data-mod="HD"]')
+    row.locator("label.out").click()
+    row.locator("label.in").click()
+    assert not row.locator("input[data-kind=out]").is_checked()
+    page.click("#mod-apply")
+    page.wait_for_selector("#mod-result-card:visible")
+    assert page.locator("#mod-result-metrics .v").nth(2).inner_text() == "14"
+    page.click("#mod-filter-btn")
+    page.click("#mod-clear")
+    page.keyboard.press("Escape")
+    assert page.is_visible("#dashboard")
+    page.click("#mod-filter-btn")
+    assert row.locator("input[data-kind=in]").is_checked()
+    assert page.locator('[value="stable"]').is_checked()
+    page.click("#mod-cancel")
+    page.keyboard.press("Control+f")
+    page.fill("#map-search", "QUAVER Crescendo")
+    assert page.inner_text("#map-count") == "4 / 32"
+    page.click('[data-sort="pp"] button')
+    assert page.locator('[data-sort="pp"]').get_attribute("aria-sort") == "ascending"
+    assert page.locator("#top-table tr:visible").first.locator("td").first.inner_text() != "1"
+    page.click("#close-view")
+    page.go_back()
+    page.wait_for_selector("#dashboard:visible")
+    assert page.input_value("#map-search") == "QUAVER Crescendo"
+    assert page.is_visible("#mod-result-card")
+    page.go_forward()
+    page.wait_for_selector("#home:visible")
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.click('[data-key="previous"]')
+    page.click("#top-jump")
+    page.wait_for_selector('#top-plays .column-toggle[aria-expanded="false"]')
+    assert page.locator("body").evaluate("el => el.scrollWidth") == 320
+    assert page.locator("#top-plays .table-wrap").evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert page.is_visible('th[data-sort="pp"]')
+
+
+def test_web_first_import_and_cached_return(site):
+    page = site.page
+    assert page.is_enabled("#local-btn")
+    page.click("#local-btn")
+    page.wait_for_selector("#error:visible")
+    assert "client.realm" in page.inner_text("#error-msg")
+    assert not site.submitted
+    site.paths["lazer"]["available"] = True
+    page.click("#error-retry")
+    page.wait_for_selector("#local-banner:visible")
+    assert site.submitted == [("local", None)]
+    assert page.inner_text("#player-name") == "One"
+    page.click("#mod-filter-btn")
+    page.click("#mod-apply")
+    page.wait_for_selector("#mod-result-card:visible")
+    page.click('[data-mode="all"]')
+    page.wait_for_selector('[data-mode="all"][aria-pressed="true"]')
+    assert not page.is_visible("#mod-result-card")
+    page.select_option("#local-player", value="2")
+    page.wait_for_selector('#player-name:has-text("Two")')
+    page.click("#close-view")
+    page.click("#local-btn")
+    page.wait_for_selector("#local-banner:visible")
+    assert page.inner_text("#player-name") == "Two"
+    assert site.submitted == [("local", None)]
+    page.click("#player-refresh")
+    page.wait_for_selector("#local-banner:visible")
+    assert site.submitted[-1] == ("local", 2)
+    page.select_option("#local-player", value="scan")
+    page.wait_for_selector("#local-banner:visible")
+    assert site.submitted[-1] == ("local", None)
+    assert page.inner_text("#player-name") == "Two"
+
+
+def test_web_poll_retry_reuses_job(site):
+    page = site.page
+    page.route(
+        "**/api/v1/jobs/*", lambda route: route.fulfill(status=503, json={"detail": "offline"})
+    )
+    page.click("#demo-btn")
+    page.wait_for_selector("#error:visible")
+    assert "重新连接" in page.inner_text("#error-msg")
+    page.unroute("**/api/v1/jobs/*")
+    page.click("#error-retry")
+    page.wait_for_selector("#dashboard:visible")
+    assert site.submitted == ["demo_player"]
+
+
+def test_web_setup_folds_credentials_and_handles_retry(site):
+    page = site.page
+    page.click("#local-btn")
+    page.wait_for_selector("#error:visible")
+    page.click("#error-setup")
+    assert not page.is_visible("#setup-form")
+    page.click("#api-toggle")
+    page.fill("#setup-client-id", "123")
+    page.fill("#setup-client-secret", "wrong")
+    page.click("#setup-test")
+    page.wait_for_selector("#setup-api-msg.setup-err")
+    page.click("#api-toggle")
+    assert not page.input_value("#setup-client-secret")
+    page.keyboard.press("Escape")
+    assert page.is_visible("#error")
+    page.click("#error-home")
+    assert not site.submitted
+
+
+def test_web_filters_keep_rows_and_local_error_keeps_log(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector("#dashboard:visible")
+    page.keyboard.press("Control+f")
+    original = page.locator("#top-table tr").first.element_handle()
+    page.fill("#map-search", "missing-map-123456")
+    assert page.is_visible("#map-empty")
+    assert original.evaluate("el => el.isConnected")
+    page.press("#map-search", "Escape")
+    assert original.is_visible()
+    page.click("#close-view")
+    site.paths["lazer"]["available"] = True
+    page.route(
+        "**/api/v1/jobs/*",
+        lambda route: route.fulfill(
+            json={"status": "failed", "error": "test log " * 200, "message": "请关闭游戏并重试"}
+        ),
+    )
+    page.click("#local-btn")
+    page.wait_for_selector("#error:visible")
+    assert page.inner_text("#error-msg") == "请关闭游戏并重试"
+    assert not page.is_visible("#error-details pre")
+    page.click("#error-details summary")
+    assert page.locator("#error-details pre").text_content() == "test log " * 200

@@ -23,9 +23,9 @@ log = logging.getLogger("osu_insight.local_api")
 
 
 class LocalApi:
-    def __init__(self) -> None:
+    def __init__(self, *, database_path: str | None = None) -> None:
         self.settings = settings
-        self.db = Database(self.settings.database_path)
+        self.db = Database(database_path or self.settings.database_path)
         self.db.init()
         self.db.mark_stale_jobs()
         self._threads: list[threading.Thread] = []
@@ -40,6 +40,9 @@ class LocalApi:
 
     def setup_status(self) -> dict:
         return setup_state.status(self.api_configured)
+
+    def set_local_directory(self, kind: str, directory: str) -> None:
+        setup_state.set_local_directory(kind, directory)
 
     def reconcile(self, user: str):
         try:
@@ -75,6 +78,9 @@ class LocalApi:
 
     def local_players(self) -> list:
         return services.local_players()
+
+    def local_plan(self, mode: str, player: str | None = None) -> dict:
+        return services.local_plan(mode, player)
 
     def local_payload(self, mode: str, player: str | None = None) -> dict:
         return services.local_payload(mode, player)

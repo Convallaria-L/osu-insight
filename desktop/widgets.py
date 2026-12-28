@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QSizePolicy,
     QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -34,6 +36,33 @@ from desktop.i18n import t as tr
 
 ICON_DIR = ROOT / "web" / "icons" / "mods"
 _ICON_CACHE: dict[str, QPixmap] = {}
+
+
+class RankItem(QTableWidgetItem):
+    """Keep the original score rank visible while Qt moves whole rows."""
+
+    def __init__(self, position: int, search: str) -> None:
+        super().__init__(str(position))
+        self.position = self.order = position
+        self.search = search
+        self.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFlags(Qt.ItemFlag.ItemIsEnabled)
+
+    def __lt__(self, other) -> bool:
+        return self.order < other.order
+
+
+class ScoreTable(QTableWidget):
+    """Stretch the title when possible, but keep it readable on small screens."""
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.fit_title()
+
+    def fit_title(self) -> None:
+        if self.columnCount() > 1:
+            fixed = self.horizontalHeader().length() - self.columnWidth(1)
+            self.setColumnWidth(1, max(215, self.viewport().width() - fixed))
 
 
 def fmt_int(value: Any) -> str:
@@ -102,9 +131,9 @@ def metric_card(title: str, value: str, sub: str = "") -> QFrame:
     layout.addWidget(label(tr(title), role="metricTitle"))
     value_label = label(value, role="metricValue")
     layout.addWidget(value_label)
-    sub_label = label(tr(sub), role="metricSub", wrap=True)
-    sub_label.setVisible(bool(sub))
-    layout.addWidget(sub_label)
+    if sub:
+        # Calling show() on a parentless label briefly creates a top-level window.
+        layout.addWidget(label(tr(sub), role="metricSub", wrap=True))
     layout.addStretch(1)
     return frame
 

@@ -3,12 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
-
-# Keep child console programs (bridge, CLI helpers) from flashing a
-# console window when the windowed Qt app spawns them on Windows.
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import time
-from pathlib import Path
 from typing import Any, Callable
 
 from app.bridge import bridge_available, bridge_command
@@ -16,8 +11,7 @@ from app.config import ROOT
 from app.ingest import Bundle
 from app.osu.map_cache import resolve_maps
 
-INPUT_PATH = ROOT / "data" / "api_pp_components_input.json"
-
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 log = logging.getLogger("osu_insight.pp_components")
 
 Progress = Callable[[float, str], None]
@@ -114,12 +108,11 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
     if progress:
         progress(0.55, f"计算官方 pp 分量 {len(payload)} 条")
 
-    INPUT_PATH.write_text(
-        json.dumps({"scores": payload}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # Background searches for separate players can reach this point together.
+    # Use the bridge's stdin so each process gets its own immutable batch.
     result = subprocess.run(
-        bridge_command([str(INPUT_PATH)]),
+        bridge_command([]),
+        input=json.dumps({"scores": payload}),
         capture_output=True,
         text=True,
         encoding="utf-8",

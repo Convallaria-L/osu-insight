@@ -29,7 +29,6 @@ def create_application(argv: list[str] | None = None):
 
 def _install_excepthook() -> None:
     import logging
-    import traceback
 
     from desktop.i18n import t as tr
 
@@ -100,58 +99,69 @@ def selftest(out_dir: str) -> int:
     """
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    app = create_application(["osu-insight-selftest"])
+    from functools import partial
+    from tempfile import TemporaryDirectory
+    from time import monotonic
+
     from app.local_api import LocalApi
     from desktop.main_window import MainWindow
     from desktop.mod_dialog import ModFilterDialog
     from desktop.setup_dialog import SetupDialog
 
-    api = LocalApi()
-    window = MainWindow(api, auto_setup=False)
-    window.resize(1340, 960)
-    window.show()
-    _pump(app, 500)
-    # close the auto-opened first-run guide if any
-    for _ in range(3):
-        modal = app.activeModalWidget()
-        if modal is None:
-            break
-        modal.reject()
-        _pump(app, 150)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    app = create_application(["osu-insight-selftest"])
 
-    window._show_home()
-    _pump(app, 200)
-    window.grab().save(str(out / "home.png"))
+    def capture(widget, name: str) -> None:
+        _pump(app, 120)
+        if not widget.grab().save(str(out / f"{name}.png")):
+            raise OSError(f"Could not save {name}.png")
 
-    dialog = SetupDialog(window, api)
-    dialog.show()
-    _pump(app, 250)
-    dialog.grab().save(str(out / "setup.png"))
-    dialog.reject()
-    _pump(app, 100)
-
-    players = api.local_players()
-    if players:
-        player_id = players[0].get("id")
+    # Exercise the same background jobs as a clean install without touching
+    # a real player's database or marking another running job as stale.
+    with TemporaryDirectory(prefix="osu-insight-test-") as temp:
+        api = LocalApi(database_path=str(Path(temp) / "test.db"))
+        window = MainWindow(api)
+        window.resize(1340, 960)
+        window.show()
         try:
-            payload = api.local_payload("official", str(player_id))
-        except Exception:  # noqa: BLE001
-            payload = None
-        if payload:
-            window._render_dashboard(payload)
-            _pump(app, 500)
-            window.grab().save(str(out / "local.png"))
+            capture(window, "home")
+            settings = SetupDialog(window, api)
+            settings.show()
+            capture(settings, "setup")
+            settings.reject()
 
-            mod_dialog = ModFilterDialog(window, payload)
-            mod_dialog.show()
-            _pump(app, 250)
-            mod_dialog.grab().save(str(out / "mod_dialog.png"))
-            mod_dialog.reject()
+            window.demo_button.click()
+            deadline = monotonic() + 10
+            while window.stack.currentWidget() is window.loading_page and monotonic() < deadline:
+                _pump(app, 50)
+            if window.stack.currentWidget() is not window.dashboard_page:
+                raise RuntimeError(window.error_label.text() or "Demo timed out")
+            capture(window, "demo")
+            window._find_map()
+            capture(window, "top")
+
+            dialog = ModFilterDialog(
+                window, window.data, query=partial(api.player_mod_filter, "demo_player")
+            )
+            dialog.show()
+            dialog._set_pick("HD", "in")
+            capture(dialog, "mod_dialog")
+            dialog.apply_button.click()
+            deadline = monotonic() + 5
+            while dialog.isVisible() and dialog._busy and monotonic() < deadline:
+                _pump(app, 30)
+            if not dialog.filter_result:
+                raise RuntimeError(dialog.message.text() or "Mod filtering timed out")
+
+            players = api.local_players()
+            if players:
+                player_id = players[0].get("id")
+                payload = api.local_payload("official", str(player_id))
+                window._render_dashboard(payload)
+                capture(window, "local")
+        finally:
+            window.close()
             _pump(app, 100)
-
-    window.close()
-    _pump(app, 150)
     print(f"qt selftest screenshots: {out}")
     return 0

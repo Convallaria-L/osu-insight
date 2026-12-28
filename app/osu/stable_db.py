@@ -11,12 +11,13 @@ ULEB128 length + UTF-8 bytes, and timestamps are .NET ticks (100 ns since
 from __future__ import annotations
 
 import io
-import json
 import os
 import struct
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from app.config import settings
 
 # beatmap ranked-status byte in osu!.db -> osu!web status name.
 STATUS_NAMES = {
@@ -37,9 +38,9 @@ MOD_SD = 32
 
 
 def default_stable_dir() -> Path:
-    env = os.environ.get("OSU_STABLE_DIR")
-    if env:
-        return Path(env)
+    directory = os.environ.get("OSU_STABLE_DIR") or settings.stable_directory
+    if directory:
+        return Path(directory)
     return Path(os.environ.get("LOCALAPPDATA", "")) / "osu!"
 
 

@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -32,7 +31,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -43,11 +42,10 @@ from app.analysis.pipeline import analyze, tag_statistics  # noqa: E402
 from app.bridge import bridge_command  # noqa: E402
 from app.config import ROOT, settings  # noqa: E402
 from app.ingest import Bundle  # noqa: E402
-from app.osu.mods import canonical  # noqa: E402
 from app.osu.map_cache import resolve_maps  # noqa: E402
+from app.osu.mods import canonical  # noqa: E402
 from app.osu.related_tags import extract_tags, load_cache, save_cache, tags_for  # noqa: E402
 from app.osu.stable_db import (  # noqa: E402
-    clean_mods_mask,
     default_stable_dir,
     load_stable,
     mods_acronyms,
@@ -55,6 +53,7 @@ from app.osu.stable_db import (  # noqa: E402
     score_accuracy,
     stable_beatmap_path,
 )
+from app.setup import lazer_realm_path  # noqa: E402
 
 MAP_CACHE = ROOT / "data" / "lazer_maps"
 OFFLINE_MAPS = ROOT / "data" / "offline_maps"
@@ -108,7 +107,7 @@ def export_local_maps(realm_copy: Path, lazer_dir: Path | None = None) -> None:
     if OFFLINE_MAPS.exists() and any(OFFLINE_MAPS.glob("*.osu")):
         return
     if lazer_dir is None:
-        lazer_dir = Path(os.environ.get("APPDATA", "")) / "osu"
+        lazer_dir = lazer_realm_path().parent
     if not lazer_dir.exists():
         return
     try:
@@ -278,10 +277,11 @@ def read_osu(path: Path) -> dict:
 
 
 def build_index(refresh: bool = False) -> dict[str, str]:
-    if INDEX_CACHE.exists() and not refresh:
+    if (not refresh and INDEX_CACHE.is_file()
+            and INDEX_CACHE.stat().st_mtime >= settings.local_directories_changed_at):
         return json.loads(INDEX_CACHE.read_text(encoding="utf-8"))
 
-    songs = Path(os.environ.get("LOCALAPPDATA", "")) / "osu!" / "Songs"
+    songs = default_stable_dir() / "Songs"
     index: dict[str, str] = {}
     if songs.exists():
         for path in songs.rglob("*.osu"):
@@ -780,7 +780,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    realm = args.realm or Path(os.environ.get("APPDATA", "")) / "osu" / "client.realm"
+    realm = args.realm or lazer_realm_path()
     if not realm.exists():
         print(f"ERROR: client.realm not found: {realm}", file=sys.stderr)
         return 2

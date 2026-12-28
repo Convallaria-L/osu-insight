@@ -1,20 +1,30 @@
 # osu-insight
 
-分析 osu! 玩家成绩与实力的原生桌面应用（Windows EXE，可选浏览器前端）。输入一个用户名，把它拆成三层看：
+osu-insight 是一个 osu! 标准模式成绩分析工具。可以查询在线玩家，也可以导入本机的 lazer 和 stable 成绩，查看每张谱面的最佳成绩、pp 分量和技能分布。
 
-- **成绩层**：官方 pp、排名、Top 200、每个成绩的真实 pp；
-- **能力层**：Aim / Speed / Reading 三维 pp 模型 + 风格原型；
-- **潜力层**：表现分重算对账、FC 缺口、近况、推荐（Phase 2+）。
+![演示玩家的成绩概览](docs/interaction-overview.png)
 
-![osu-insight 主界面](docs/screenshot.png)
->
-> 当前状态：**Phase 0/1 + 官方 C# 引擎 + 本地 lazer/stable 合并分析 + Windows 桌面版已实现**。搜索玩家或分析本地成绩；真实玩家 API 分析需要 osu! OAuth 应用（桌面版首次使用引导可直接绑定）。
->
-> 详细设计、数据源核对与风险分析见 [可行性分析与架构设计](docs/可行性分析与架构设计.md)。
->
-> 用官方 C# 引擎（ppy/osu NuGet）对本地成绩算 pp 的可行性，见 [本地成绩 + ppy/osu 计算 pp](docs/本地成绩与ppy-osu计算pp可行性.md)。
+## 第一次使用
 
-## 快速开始
+Windows x64 用户请完整解压压缩包，双击 `osu-insight.exe`。保留旁边的 `_internal` 文件夹。默认打开 Qt 桌面窗口，无需另装 Python、.NET 或浏览器。
+
+| 想做什么 | 从哪里开始 |
+|---|---|
+| 先看效果 | 点 **查看演示**。使用 8 张谱面的元数据和 32 条合成成绩，无需账号。 |
+| 分析自己的存档 | 点 **分析本地成绩**。首次扫描会从 lazer 的 `client.realm` 识别玩家，再合并同名玩家的 stable 成绩。只装 stable 时无法单独建库。 |
+| 查询在线玩家 | 输入用户名、`@用户名`、数字 ID 或 osu! 玩家主页链接，按 Enter。首次搜索可选 **绑定并继续**，凭据验证成功后会接着搜索。 |
+
+![首页的三种入口](docs/interaction-home.png)
+
+### 常用操作
+
+- **返回主页** 或 `Ctrl+K` 聚焦搜索框。分析进行中可点 **后台运行**，从首页查看进度或结果。后台任务只在当前会话内跟踪，完成时不会打断其他操作。
+- 首页的 **继续查看** 保留上份结果的阅读位置、排序、关键词和筛选。玩家、计分范围或分析结果变化后，按新数据重新开始。
+- 结果页按 `Ctrl+F` 跳到 **Top 200**。可以组合多个关键词搜索谱面、曲师、难度、ID、平台或 Mods。点击可排序的列名切换升降序，`#` 始终表示原排名。窄窗口可点 **全部列** 展开 pp 分量和 IF FC。
+- 用 **筛选成绩** 在一个窗口选择平台、必含与排除模组。**重置** 只清空当前草稿，**应用筛选** 后才会重算。`Esc` 取消编辑，结果卡上的 **清除** 移除已应用条件。筛选结果与完整 Top 200 分开显示。
+- 本地玩家下拉菜单可以切换玩家或 **重新扫描所有玩家**。**仅官方计分** 和 **包含全部成绩** 使用各自的分析结果。平时点 **刷新** 只重算当前玩家。
+
+## 快速开始（源码）
 
 ```powershell
 python -m venv .venv
@@ -27,61 +37,17 @@ python -m venv .venv
 .\.venv\Scripts\python.exe run_app.py --web
 ```
 
-主界面只有两个入口：
+### 本地设置与数据
 
-- **搜索框 + 搜索键**：输入 osu! 用户名（或 `@用户名`），拉取官方 best 200 并分析；
-- **分析本地成绩**：合并读取本机 osu!lazer（`client.realm`）与 osu!stable（`scores.db`）的本地成绩，重算 pp。
+- 桌面版默认检查 `%APPDATA%\osu\client.realm` 和 `%LOCALAPPDATA%\osu!\scores.db`。非默认安装可在 **设置 → 本地成绩 → 选择目录** 指向包含相应文件的文件夹，也可以恢复默认。环境变量 `OSU_LAZER_DIR` 和 `OSU_STABLE_DIR` 优先于界面设置。
+- 目录改变后，下次本地分析重新识别玩家。数据库没有更新时直接读取缓存。缺失的谱面可能需要联网下载。本地分析和演示无需 API 凭据。发布包不含玩家数据库、凭据或 `.osu` 谱面文件。
+- Windows 版默认在 `%LOCALAPPDATA%\osu-insight` 保存设置、缓存和日志。可在启动前指定 `OSU_INSIGHT_HOME` 使用独立目录。不要分享 `settings.json`、`.env` 或个人数据库。
+- 桌面版通过 `app/local_api.py` 进程内调用分析服务，无需启动 HTTP 服务。运行 `osu-insight.exe --web` 可选用本机浏览器前端。两端共享 `app/services.py` 和 `app/jobs.py`。
+- `osu-insight.exe --qt-selftest <目录>` 在临时数据库里跑演示分析和模组筛选，输出首页、设置、概览、Top 200、筛选窗口截图。已有本地数据时还会输出本地页，请留意截图中的路径和玩家信息。
 
-![主界面](docs/screenshot-home.png)
+### 构建 Windows 程序
 
-顶部栏品牌标题右侧依次是 **浅色/深色** 切换按钮和 **语言** 按钮（简体中文 ▼ → 简体中文 / 繁體中文 / English）；最右侧是算法信息和「设置」，结果页还有 **✕** 按钮返回主页。主题与语言会立即生效并保存到数据目录的 `settings.json`，下次启动沿用（默认：深色 + 简体中文）。
-
-- 本地结果页仍可切换 **仅官方计分 / 包含全部成绩**，并可切换本机多个 player；
-- 表格里多了 **平台** 列（`stable` / `lazer`），位于 SR 之前；
-- 搜索或重算过程中点 ✕ 回主页后，后台任务完成也不会把页面强行拉回结果页。
-
-演示数据不是真实玩家：**8 张真实 ranked 谱面 + 合成成绩 + rosu-pp 4.0.2（2025-10 算法）**。
-它的用途是把整条 pipeline 和 UI 跑通，界面里会明确标注；网页版可通过 `#/player?user=demo_player` 访问，桌面版直接搜索 `demo_player`。
-
-> 界面有两种前端，共用同一套 Python 分析核心：
-> - **原生桌面窗口（默认）**：`desktop/` + `app/local_api.py`，进程内直接调用 `app/services.py`（2B，无 HTTP、无浏览器、无端口）；
-> - **浏览器版（可选）**：`web/` + `app/main.py`（FastAPI），用 `--web` 启用，也可单独 `uvicorn app.main:app`。
-
-## 桌面版（Windows EXE，原生窗口，不依赖浏览器）
-
-不需要安装 Python / .NET：把 `dist\osu-insight\` 整个文件夹拷走，双击 `osu-insight.exe` 即可打开**原生桌面窗口**（Qt Widgets，不是浏览器，也不启动本地 HTTP 服务/端口，无控制台窗口）。
-
-![桌面版主界面](docs/screenshot-qt-home.png)
-
-![本地成绩（原生界面）](docs/screenshot-qt-local.png)
-
-**首次使用引导**（首次启动自动弹出；以后随时可点右上角 **设置** 重新打开）：
-
-![首次使用引导（原生对话框）](docs/screenshot-qt-setup.png)
-
-1. 绑定 osu! API：打开 osu! OAuth 应用页面新建应用，填入 Client ID / Client Secret，点 **保存并测试**（先向 osu! 验证凭据，成功后才写入本机）。凭据只保存在 `%LOCALAPPDATA%\osu-insight\settings.json`；
-2. 本地成绩状态：自动检测 `%APPDATA%\osu\client.realm`（lazer）与 `%LOCALAPPDATA%\osu!\scores.db`（stable），并显示官方 pp 引擎是否就绪；
-3. 点 **稍后设置** 也可以：先用「分析本地成绩」，之后在「设置」里再绑定 API。
-
-说明：
-
-- 桌面版自带：Python 运行时、PySide6/Qt、官方 pp 引擎（`osu-pp-bridge.exe`，self-contained，无需 .NET）和公开谱面标签元数据缓存（`related_tags.json`）；
-- **发布包不包含 `.osu` 谱面文件**：本地 lazer 首次分析会把用户自己 lazer 的谱面导出到本机 `data/offline_maps`，stable 会扫描本机 `Songs`；仍缺的谱面才从 `osu.ppy.sh` 按需下载并缓存。API 分析会按需下载谱面；首次分析需要联网；
-- 发布包不包含 `.env`、数据库、任何玩家的本地分析数据，也不包含 API 凭据；
-- 数据目录：`%LOCALAPPDATA%\osu-insight\`（`data/` 数据库与本地分析结果、`settings.json`、`logs/launcher.log`、`logs/app.log`）。可用环境变量 `OSU_INSIGHT_HOME` 指定其它目录（便携模式）；
-- 关闭应用窗口即退出；没有控制台窗口。遇到异常会弹出错误框，详情写入 `logs/app.log`；
-- 首次点「分析本地成绩」时若还没有本地索引，会自动**扫描 `client.realm` 的全部玩家**并导入（本机约 1–2 分钟）；
-- 本地 banner 的统计随口径切换：**仅官方计分** = `计分 1,318 · 2,015 不计`；**包含全部成绩** = `计分 3,226 · 107 不计`（计分 + 不计 = 游玩次数）；
-- 需要浏览器版/调试时可以运行 `osu-insight.exe --web`（启动 FastAPI 并打开浏览器）；默认路径不需要它；
-- 构建自检：`osu-insight.exe --qt-selftest <目录>` 会离屏渲染主界面/本地页/筛选/引导截图（用于验证打包后的 Qt 能正常渲染）。
-
-**技术上如何做到不依赖网页**：桌面端是 Qt Widgets 界面（`desktop/`），默认通过进程内的 `app/local_api.py` 直接调用 `app/services.py` / `app/jobs.py`（2B：无 FastAPI、无 HTTP、无端口）；FastAPI（`app/main.py`）与 `web/` 仍保留为可选的浏览器前端/调试入口（`--web`）。两条前端共用同一套分析服务，避免两套逻辑漂移。
-
-![模组筛选（原生对话框）](docs/screenshot-qt-mod.png)
-
-![模组筛选结果（原生界面）](docs/screenshot-qt-filter.png)
-
-构建（源码）：
+从源码打包需要 .NET 10 SDK 和上面创建的 Python 虚拟环境。官方 pp 引擎也可单独构建，参见下文。
 
 ```powershell
 # 测试 + 发布 self-contained 官方引擎 + PySide6/PyInstaller 打包
@@ -110,73 +76,31 @@ python -m venv .venv
 
 ### 外观与语言
 
-![浅色模式（简体中文）](docs/screenshot-light-zh.png)
-
-- **浅色 / 深色**：点标题右侧的「浅色」/「深色」按钮即时切换；卡片、表格、雷达/柱状/折线/分布图、弹窗、首次引导都会跟随主题；
-- **语言**：点旁边的「简体中文 ▼」选择 **简体中文 / 繁體中文 / English**；所有原生界面文案（含后端的警告、任务进度、错误提示）即时切换，当前页面/数据/筛选结果/排序不会丢；切换时正在运行的分析或本地导入仍会继续并正常完成；
-- 选择保存在 `%LOCALAPPDATA%\osu-insight\settings.json` 的 `theme` / `language` 字段；
-- 机器翻译边界：English 文案为人工编写；繁體中文由简体字符 + 常用词汇表转换（如 设置→設定、本地→本機、数据→資料）；极少数仅出现在数据里的自定义文本（例如谱面标题）按原样显示；
-- 可选的浏览器版（`--web`）仍只有深色 + 简体中文（主题/语言未加）；本轮的数据修正（月度含 bonus、本地隐藏排名走势、三维技能模型 ACC/BONUS 单列、Top 200 的 Acc pp / IF FC 列、中位数标注）已同步到网页版。
-
-![English · light](docs/screenshot-light-en.png)
-
-![繁體中文 · dark](docs/screenshot-dark-tw.png)
-
-### 与 HTML 版样式对齐（2026-12-27）
-
-- 深色配色直接取自 `web/style.css`（`--bg #0b0c10`、`--text #eef0f7`、`--muted #99a1b7`、`--pink-soft #ff9ac6`、`--blue #66ccff`、`--line #272b3a`）；页面背景加上了同款粉/蓝/绿柔光，卡片使用同款半透明渐变；
-- 顶栏品牌改为 `osu!<pink>insight</pink>` + `beta` 徽章；卡片圆角 16px、内边距 20px、指标卡 13px、胶囊/筛选标签 6px、输入框 10px、按钮统一 10px 小圆角；
-- 字号/粗体对齐：主标题 54px/800、卡片标题 16px/700、指标标题 11px/500、指标值 19px/750、玩家名 27px/800、大 pp 42px/800、主按钮 16px/700；表格 pp 列粉色加粗、miss 非零红色加粗、地图标题加粗；
-- 本地横幅由粉色改为 HTML 的蓝色体系，模式切换为蓝底胶囊；本地玩家头像为 58px 圆角方块渐变；**API 玩家头像从 `avatar_url` 异步下载，圆角显示并缓存到 `data/avatars/`**（下载失败或离线时回退到首字母渐变）；筛选模组按钮改为 pink small 样式；
-- 图表配色对齐：月度曲线为蓝色折线 + 面积填充（排名曲线仍为粉色）；SR/PP 分布曲线为蓝色 + 面积、橙色中位线与「中位数 x.x★」标注、粉色峰值「峰值 x.x★ · y%」；雷达图为粉色外框 + 浅填充、蓝色中心虚线、顶点百分比粉色、中心点为蓝/粉，柱状图标签/数值改为 muted 灰；
-- 本地成绩不再显示「排名走势」卡片（本地没有 osu! 资料页的 rank_history）；API 模式保留，且横轴改为日期（`rank_history` 从旧到新排序，90 天；旧缓存按 `meta.generated_at` 自动补日期）；
-
-### 交互与性能（2026-12-27）
-
-- **本地分析秒开**：点击「分析本地成绩」时，如果已有的 `local_players/<id>/official.json` 比 `client.realm` / `scores.db` 新，直接加载缓存（约 0.3–0.5 秒），不再每次跑官方引擎；Realm 或 stable 数据库有更新时会自动重算，也可以点玩家卡片的 ↻ 强制重算；
-- **不再弹终端窗口**：所有子进程（官方 bridge、CLI 子进程、稳定库读取）在 Windows 上都用 `CREATE_NO_WINDOW` 启动；
-- **主题 / 统计范围切换无闪烁**：切换主题时只原地更新样式与当前页，不再重建整个窗口；统计范围 / 玩家切换时禁用中间重绘；语言切换重建时同样不产生中间帧；
-- 语言切换仍会重建一次界面（文案全部更新），但已去掉最重的那段仪表盘重复重绘；
-- **Top 200 表格提速**：平台 / Mods 胶囊改用 `QStyledItemDelegate` 直接绘制（不再每行创建 4 个 holder/pill 控件），仪表盘渲染约从 0.65s 降到 0.25s，主题重刷约 1.5s → 0.5s，统计范围切换约 0.65s → 0.25s；
-- **Mods 列加宽**（80 → 100px），`HDNCNFAL` 等 8 字符组合可完整显示；筛选结果表的 Mods 列也加宽到 112px；
-- **SR 列 52 → 72px**，用官方 osu! 星数光谱绘制圆角实心气泡：6★ 左右紫底黑字、9★ 黑底黄字；文字按当前官方 `ForStarDifficultyText`：<6.5★ 黑色 75% 不透明度、6.5–<9★ `Orange1 #ffd966`、≥9★ 走官方文字渐变 `#f6f05c → #ff8068(9.9) → #ff4e6f(10.6) → #c645b8(11.5) → #6563de(12.4)`（9.1★ 起就是这条渐变色，不再固定黄色）；
-- **Top 200 行高 46 → 80px**，谱面标题与 `artist · [version]` 允许换行（副行 11.5px），长标题/长艺术家不再被截断；
-- 主页搜索框上方的小字改为整行居中，修复此前因 `max-width` 左对齐导致观感偏左的问题。
-- **API 首次分析提速**：官方 bridge 可用时，API 分析不再逐张请求 `/beatmaps/{id}/attributes`（Top 200 最多 200 次、每次受 60 次/分钟限制）；bridge 在计算 pp 分量时已同时返回 `stars/aim/speed/reading/flashlight/slider_factor/max_combo`，直接复用这些难度属性。实测 mrekk（200 张图，tags/谱面缓存已热）从 API 读取到分析完成约 **22 秒**（取数与谱面 10.9s + bridge 9.3s）；冷谱面下载和缺失 tags 仍受网络限制；
-- **tags 补全**在已有 716 个 mapset 缓存的基础上，缺失部分按 API 限制并发补全（4 并发，约 60 请求/分钟），现有 API 玩家读取时即时应用；
-- 排名走势悬停的排名改为整数显示（去掉 `.00`）；
+桌面版左上角支持深色和浅色主题，也可在简体中文、繁體中文和 English 之间切换。偏好保存在 `settings.json`，切换时保留当前任务和筛选条件。浏览器版以简体中文显示。
 
 ## 分析真实玩家
 
-- **桌面版**：首次启动的「首次使用引导」或右上角「设置」里填入 Client ID / Client Secret，保存并测试即可（写入本机 `settings.json`，无需手改 `.env`）。
-- **源码运行**：
+在 **设置 → 在线玩家搜索** 打开 [osu! OAuth 应用页面](https://osu.ppy.sh/home/account/edit#new-oauth-application) 创建应用。名称自定，回调地址可填 `http://127.0.0.1:8000/callback`。把 Client ID 和 Client Secret 粘贴到界面，点 **保存并测试**。验证成功后才写入本机设置。
 
-1. 打开 <https://osu.ppy.sh/home/account/edit#new-oauth-application>，新建 OAuth 应用。
-   - 名称随意；回调填 `http://127.0.0.1:8000/callback`（只用 client credentials 时回调不参与流程）。
-2. 复制 `.env.example` 为 `.env`，填入 `OSU_CLIENT_ID` / `OSU_CLIENT_SECRET`。
-3. 重启 uvicorn，在搜索框输入 `@用户名`（或数字 id），点“分析”。
-
-首次分析会抓 profile + Top 100 + 谱面 + 每个 `(谱面, mods)` 的难度属性，约 **40–80 个请求**，受 60 请求/分钟限制，通常 **1–2 分钟**。之后命中 SQLite 缓存，秒开。
-
-> 本次实现环境没有 OAuth 凭据，真实 API 的完整链路（token → profile → top100 → beatmaps → attributes）由
-> `tests/test_client.py` 用 `httpx.MockTransport` 回放验证。接入真实账号后，第一件事是看玩家卡右上角的
-> **“对账”徽章**：Top 100 重算 pp 与官方 pp 的偏差应小于 1%。
+源码用户也可把 `.env.example` 复制为 `.env`，配置 `OSU_CLIENT_ID` 和 `OSU_CLIENT_SECRET` 后重启。首次分析需要联网，耗时取决于尚未缓存的谱面、标签和 API 限流。玩家资料下方显示本次分析时间，算法版本与限流信息在设置中查看。
 
 ## 已实现
 
-- **主界面**：只有搜索框 + 「搜索」与「分析本地成绩」两个入口；结果页右上角 ✕ 返回主页；hash 路由（`#/player`、`#/local`），旧链接 `?user=` / `?local=1` 仍可用。
+[可行性分析与架构设计](docs/可行性分析与架构设计.md) 和 [本地成绩与官方引擎](docs/本地成绩与ppy-osu计算pp可行性.md) 介绍了数据源和分析流程。
+
+- **主界面** 支持玩家搜索、本地成绩和演示。浏览器保留旧版查询链接。
 - osu! API v2 客户端：client credentials、token 自动刷新、全局 1 req/s 令牌桶、429/5xx 退避、`x-api-version: 20220705`。
 - SQLite 存储与缓存：`users / snapshots / beatmaps / beatmap_difficulty / scores / analyses / jobs`。
 - 采集：profile、**best 最多 200（2×100，取全部可得的最好成绩；不含 recent 最近游玩）**、批量谱面（50/批）、按 `(beatmap_id, mods_sig)` 共享的难度属性缓存。
 - 分析：Aim / Speed / Reading 三元 pp 模型（Top 200 分量）、表现分（每图最佳加权 + bonus）对账、SR/BPM/AR 分布、排名历史。
 - 任务：`POST /analyze` → job → 轮询进度 → 结果落库；重启时把 stale job 标失败。
-- 桌面 UI：PySide6/Qt Widgets（`desktop/`）——主界面、卡片、Top 200 表、雷达/柱状/折线/分布图、模组筛选弹窗、首次使用引导，全部 QPainter 原生绘制；默认走进程内 `LocalApi`；支持 **深色/浅色主题** 与 **简体中文 / 繁體中文 / English** 即时切换；配色、字号/粗体、圆角、徽章、蓝色本地横幅与图表配色对齐 HTML 版。
+- 桌面 UI：PySide6/Qt Widgets（`desktop/`）——主界面、卡片、Top 200 表、雷达/柱状/折线/分布图、平台与模组筛选、设置窗口，全部 QPainter 原生绘制；默认走进程内 `LocalApi`；支持 **深色/浅色主题** 与 **简体中文 / 繁體中文 / English** 即时切换；配色、字号/粗体、圆角、徽章、蓝色本地横幅与图表配色对齐 HTML 版。
 - 可选浏览器前端：无构建、零 npm 依赖的暗色单页；三元图 / 柱状图 / 折线图用原生 SVG（`--web` 启用）。
 - 官方 C# 引擎 POC：`tools/osu-pp-bridge` 引用 `ppy.osu.Game 2026.1204.0`，公开成绩对账 0.00 pp。
 - 本地 lazer + stable 接入：`scripts/import_lazer.py` 读 `client.realm` 与 stable 的 `scores.db` + `osu!.db`，合并后跑官方引擎；Top 200 表带 `平台`（lazer / stable）列，显示总 pp 与 Aim/Speed/Reading 分量。
-- 桌面版：PyInstaller 窗口化单文件夹 EXE（`run_app.py` + `osu-insight.spec`），自带 PySide6 与 self-contained 官方引擎（不内置谱面文件，按需下载/缓存）；首次启动自动弹出原生引导绑定 API / 检测本地路径，设置页可随时重开；默认不依赖浏览器/HTTP。
+- 桌面版：PyInstaller 窗口化单文件夹 EXE（`run_app.py` + `osu-insight.spec`），自带 PySide6 与 self-contained 官方引擎（不内置谱面文件，按需下载/缓存）；按需绑定 API、检测或选择本地目录；默认不依赖浏览器/HTTP。
 - 服务层：`app/services.py`（共享操作）+ `app/local_api.py`（桌面进程内后端，线程化任务）；`app/jobs.py` 的 `analyze_process` / `run_local_import` 供 FastAPI 与桌面端共用。
-- 测试：104 个，含 mock 完整 API 链路、扩展采集、缓存命中、并发下载、Top 200 表、模组/平台筛选、CL 忽略与 tags 分母、tags 自动补全/缓存合并、官方总分/准确率公式、API 平台判定、模组图标、stable 数据库解析、设置持久化、i18n 覆盖、主题切换、服务层/本地 API/本地任务外键回归、月度 bonus 与三维 pp 拆分（ACC/BONUS 单列）。
+- 测试覆盖 Qt / 浏览器交互、模拟 API 链路、扩展采集、缓存命中、并发下载、Top 200 表、模组/平台筛选、CL 忽略与 tags 分母、tags 自动补全/缓存合并、官方总分/准确率公式、API 平台判定、模组图标、stable 数据库解析、设置持久化、i18n 覆盖、主题切换、服务层/本地 API/本地任务外键回归、月度 bonus 与三维 pp 拆分（ACC/BONUS 单列）。
 
 ## API（FastAPI，可选；桌面版默认走进程内 LocalApi）
 
@@ -186,7 +110,7 @@ python -m venv .venv
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/meta` | 版本、算法 epoch、API 是否配置、演示是否可用、HOME 目录 |
-| `GET` | `/api/v1/setup` | 首次使用引导状态：API 绑定、lazer/stable 路径、引擎就绪 |
+| `GET` | `/api/v1/setup` | API 绑定、lazer/stable 路径、引擎就绪 |
 | `POST` | `/api/v1/setup/api` | 验证并保存 osu! API 凭据（`{client_id, client_secret}`） |
 | `POST` | `/api/v1/setup/onboarded` | 标记引导已完成 / 稍后设置 |
 | `POST` | `/api/v1/players/{user}/analyze?demo=false` | 创建分析任务；`demo=true` 用演示数据 |
@@ -196,6 +120,7 @@ python -m venv .venv
 | `GET` | `/api/v1/local/players` | 本地 player 列表（id / username / 成绩数） |
 | `GET` | `/api/v1/local?player=<id>&mode=...` | 指定 player 的分析 |
 | `GET` | `/api/v1/local/player` | 当前默认本地玩家与排除原因统计 |
+| `GET` | `/api/v1/local/plan?mode=official&player=<id>` | 检查缓存、文件变更、重新扫描需求和缺失条件，不启动导入 |
 | `POST` | `/api/v1/local/import` | 首次本地分析：扫描 Realm 的全部玩家并导入 |
 | `POST` | `/api/v1/local/{player}/recompute` | 后台重跑本地脚本，重算该 player 的全部指标 |
 | `GET` | `/api/v1/players/{user}/mod-filter?include=HR&exclude=DT&platform=all` | 模组/平台筛选 pp（API） |
@@ -214,7 +139,7 @@ app/
   bridge.py            官方 pp 引擎定位（self-contained exe / dotnet 回退）
   services.py          共享业务操作（meta / 本地分析读取 / 筛选 / 对账 / 玩家）
   local_api.py         桌面版进程内后端（无 HTTP）：读数据 + 线程化任务
-  setup.py             首次使用引导：凭据验证、本地路径检测
+  setup.py             凭据验证、本地路径检测和目录选择
   db.py                SQLite 访问 + schema 初始化
   ingest.py            API → Bundle（含难度缓存）
   jobs.py              异步分析任务
@@ -237,8 +162,9 @@ desktop/               原生桌面 UI（PySide6/Qt Widgets）
   app.py               应用入口、错误对话框、离屏自检截图
   main_window.py       主窗口 / 页面 / 表格 / 全部卡片
   widgets.py           卡片、pill、模组图标、雷达图、柱状图、折线图、分布图
-  mod_dialog.py        模组筛选（✓/✗）与平台选择对话框
-  setup_dialog.py      首次使用引导对话框
+  mod_dialog.py        平台与模组联合筛选窗口
+  setup_dialog.py      凭据与本地目录设置
+  navigation.py        玩家输入解析与分析任务状态
   theme.py             深色/浅色配色与 QSS
   i18n.py              界面翻译（英文表 + 后端消息模式）
   i18n_tw.py           生成的简→繁字符表（开发时由 scripts/generate_i18n_tw.py 生成）
@@ -263,7 +189,7 @@ run_app.py             桌面版入口（同步资源 + 启动 Qt 窗口；--web
 osu-insight.spec       PyInstaller 配置
 poc/pp_probe.py        rosu-pp 性能/字段探针
 demo/bundle.json       演示数据（真实谱面 + 合成成绩）
-tests/                 104 个测试
+tests/                 分析、导入、Qt 和浏览器回归测试
 ```
 
 ## 测试
@@ -272,8 +198,15 @@ tests/                 104 个测试
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-其中 `tests/test_client.py` 用 `httpx.MockTransport` 回放完整 API 链路，验证：
-token → profile → top 100 → 批量谱面 → 按 mods 的属性 → 落库 → 二次请求命中缓存。
+桌面交互测试使用 Qt 离屏平台。浏览器测试会启动临时回环服务和无头浏览器，并使用模拟的凭据验证与导入任务。需要这些测试时安装可选依赖，已安装 Microsoft Edge 的 Windows 机器可以跳过 Chromium 下载。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop,webtest]"
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+`tests/test_client.py` 通过 `httpx.MockTransport` 回放 API 请求。需要本地索引的集成检查在没有存档时自动跳过。
 
 ## 本地算 pp 的 POC
 
@@ -320,7 +253,7 @@ dotnet run --project tools/osu-pp-bridge -- --realm "$env:TEMP\client-copy.realm
 
 ## 本地成绩（lazer + stable 合并）
 
-![本地成绩 · 仅官方计分](docs/screenshot-local.png)
+> 下文保留部分旧版真实数据截图，展示字段和计算案例。当前按钮位置请参考本文开头的操作说明。
 
 「分析本地成绩」会同时读两份本地数据并**合并**分析：
 
@@ -489,29 +422,25 @@ API 模式读取缓存时也会立即应用最新 tags 缓存（例：mrekk 的 
 没有构建步骤，用 hash 路由区分页面：
 
 ```text
-#/                         主界面（搜索框 + 分析本地成绩）
+#/                         首页（搜索、本地成绩、演示与本次会话的任务）
 #/player?user=<name>       玩家分析面板
 #/local?player=<id>&mode=  本地成绩面板（lazer + stable 合并，mode=official|all）
 ```
 
 - 旧链接 ?user=mrekk / ?local=1&mode=all 会自动改写成上面的 hash；
 - 浏览器前进/后退可用；
-- 「可用」卡片才可点击，其余弹「开发中」提示。
+- 离开结果页后，可用首页的「继续查看」返回上次的表格位置。
 
 ## 模组筛选 pp
 
-总 pp 左侧的 **「筛选模组」** 按钮（粉底黑字）可以按模组与平台筛选成绩并重算表现分（API / 本地两种面板都有）。筛选弹窗里每个模组简写后面都会显示对应的官方模组图标（`DT(NC)` 同时显示 DT 与 NC 两个图标；结果卡片的「含/不含」标签也会带上图标）。
+点击结果页右侧的 **筛选成绩**，在同一个窗口选择平台和模组。每个平台显示对应成绩数量，空平台不可选。
 
-![筛选模组弹窗](docs/screenshot-mod-filter.png)
+![平台与模组筛选](docs/interaction-dialog.png)
 
-规则：
-
-- 每个模组有两个框：**✓ 只统计包含**该模组、**✗ 只统计不包含**该模组；两个都不选表示可以包含也可以不包含；同一模组的 ✓ 与 ✗ 互斥；
-- 例：**✓HR + ✗DT(NC)** → 统计所有含 HR 且不含 DT/NC 的成绩（HRHD、HRFL 等都算）；
-- **全部不选 = 全部成绩**；
-- `DT` 与 `NC` 合并在 `DT(NC)` 一个桶（✓ = 含 DT 或 NC，✗ = 两者都不含）；`CL` 是单独模组（不再默认包含/忽略）；
-- 弹窗底部只有 **清空** 和 **筛选** 两个按钮；
-- 点击 **筛选** 后弹出平台选择：**仅 stable / 仅 lazer / 全部**（按钮上带当前成绩池的平台数量，没有成绩的平台自动禁用）。
+- **✓** 表示必须包含，**×** 表示必须排除，留空则不限。同一模组的两个条件互斥。
+- 选 **✓ HR** 和 **× DT(NC)** 时，HRHD、HRFL 等符合条件的成绩计入，带 DT 或 NC 的成绩排除。
+- DT 与 NC 合并处理，CL 可单独筛选。只选择平台也能重算。所有条件留空且选择全部平台时，会统计整个成绩池。
+- 点 **应用筛选** 后显示独立结果。点 **编辑筛选** 可以继续修改，**取消** 留下已应用的条件。
 
 ```text
 从「全部已计分成绩」里按上述规则筛选（本地用完整存档，API 用 best 200）
@@ -524,9 +453,7 @@ API 模式读取缓存时也会立即应用最新 tags 缓存（例：mrekk 的 
 - API 侧「无任何模组条件 + 平台 = 全部」时结果直接等于官方 pp（bonus 按官方总分反推）；其它情况 bonus 按命中谱面数估算；
 - 本地模式基于完整存档计算；API 模式基于 best 200（旧缓存只有 Top100 时会提示刷新）。
 
-![选择平台](docs/screenshot-platform.png)
-
-![筛选结果](docs/screenshot-mod-result.png)
+![筛选结果](docs/interaction-filter.png)
 
 实测（2026-12-26）：
 
@@ -578,17 +505,11 @@ GET /api/v1/local/mod-filter?player=<id>&mode=official|all&include=HR&exclude=DT
 
 ## 刷新按钮
 
-玩家昵称右侧有一个 **↻** 按钮，用于重算当前玩家的全部指标：
+玩家昵称右侧的 **刷新** 会重新获取在线成绩或重算当前本地玩家的数据。演示数据固定，无需刷新。
 
-| 模式 | 行为 |
-|---|---|
-| API / 演示 | 重新走 `analyze?refresh=true`：重拉 top100、重算 pp 分量与所有面板 |
-| 本地成绩 | `POST /api/v1/local/{player}/recompute`：后台重跑 `import_all_players.py --offline --player <id>`（lazer + stable 合并），完成后自动重新加载 |
-
-- 重算期间按钮旋转并禁用；
-- 本地重算本机约 **25–30 秒**（3,000 条成绩走官方引擎）；
-- 失败会自动重试一次，并在错误里写明是哪个 player、哪一步失败；
-- 本地重算只会更新该 player，其他 player 的索引条目保持不变。
+- 本地刷新只更新当前玩家，其他玩家的索引条目会保留。新增账号后，可在玩家菜单选择 **重新扫描所有玩家**。
+- 任务进行中可以回到首页，重复打开同一任务会显示已有进度。进度连接中断后点 **重试** 会尝试重新连接。
+- 本地导入失败时先看界面提示，需要排查细节时再展开 **错误详情**。如有上次结果，可先返回查看。
 
 ### 重算失败怎么排查
 
@@ -601,8 +522,8 @@ GET /api/v1/local/mod-filter?player=<id>&mode=official|all&include=HR&exclude=DT
 
 **桌面版本地分析显示 `exit 1` / 本地重算失败（v0.2.1 增强诊断）**：
 
-- 失败详情现在会直接显示在错误页，并写入 `%LOCALAPPDATA%\osu-insight\logs\local_import.log`；
-- 同时检查 `logs/cli_error.log`、`logs/app.log`，请把这三个日志中最近一次的内容发给维护者；
+- 错误页的 **错误详情** 保留原始报错，完整日志写入 `%LOCALAPPDATA%\osu-insight\logs\local_import.log`；
+- 同时检查 `logs/cli_error.log` 和 `logs/app.log`。分享日志前请移除个人路径和凭据信息。
 - 常见原因是 **osu!lazer 正在运行、`client.realm` 被占用**：退出 osu!lazer 后重试；复制 Realm 失败时新版会直接提示；
 - Realm 读取为 0 条时会明确提示 `client.realm returned 0 scores`，通常是 lazer Realm schema 比 bridge 编译的 `ppy.osu.Game` 新，需要更新 bridge 包；
 - 另有本地 `scores.db` 异常、磁盘空间不足、子进程被安全软件拦截等可能，日志会给出具体阶段。
@@ -639,18 +560,18 @@ GET /api/v1/local/mod-filter?player=<id>&mode=official|all&include=HR&exclude=DT
 
 ## Top 200 成绩表
 
-![Top 200 成绩表（桌面版新增 Acc pp / IF FC 总 pp 列）](docs/screenshot-qt-top200.png)
+![Top 200 成绩表](docs/interaction-top.png)
+
+按 `Ctrl+F` 搜索表格。点列名可以更改排序，缺失数值始终排在后面。切换到精简列时会保留正在排序的列。
 
 「Top 200 成绩」表展示 **最多 200 条每图最佳成绩**（按 pp 降序）：
 
 - API 模式：正好是能拿到的全部 best 200（不含 recent，见「采集」与「没有全量历史」）；
-- 本地模式：本地区重后按 pp 降序的前 200 张图（Uzsoft：485 张图 → 显示 200 行）；
-- 星数/PP 分布右侧的「Top 200 成绩」也同步改成 200 条；
+- 本地模式：本地去重后按 pp 降序的前 200 张图（Uzsoft：485 张图 → 显示 200 行）；
 - Mods 分布、Top 200 tags、`accuracy_top200`、三维技能模型、月度 pp 也统一为 **Top 200**；API 模式不再计算/显示月度 pp；
 - **Acc pp**：官方引擎给出的该成绩 Accuracy pp 分量（`pp_accuracy`）；
 - **SR**：列宽 72px，按官方星数光谱（`0.1 #aaaaaa→#4290fb`, `1.25 #4fc0ff`, `2.0 #4fffd5`, `2.5 #7cff4f`, `3.3 #f6f05c`, `4.2 #ff8068`, `4.9 #ff4e6f`, `5.8 #c645b8`, `6.7 #6563de`, `7.7 #18158e`, `9.0 #000000`, `10.0 #000000`）绘制圆角实心气泡；文字按官方 `ForStarDifficultyText`：<6.5★ 黑色 75% 不透明度、6.5–<9★ `#ffd966`、≥9★ 文字渐变（`#f6f05c → #ff8068(9.9) → #ff4e6f(10.6) → #c645b8(11.5) → #6563de(12.4)`）；6★ 左右紫底黑字、9★ 黑底黄字；
-- 每行高度 80px，谱面标题/艺术家与难度自动换行，完整显示；
-- Combo 列宽 80 → 96px（其他列小幅收紧补偿），可完整显示 `xxxx/xxxx` 与 `1,013/1,013`；
+- 桌面版可悬停查看较长的谱面标题与难度。Combo 列展示当前连击和最大连击。
 - **IF FC 总 pp**：保持当前准确率不变、把 miss 置 0 并补满连击（`max_combo` 取谱面最大连击）后，用同一套官方引擎重算出的总 pp（`pp_fc`）；已经是 miss=0 的成绩此列等于当前总 pp；
 - **Miss 列**：miss > 0 时数字红色加粗，miss = 0 时使用普通文字颜色（深色主题下为白色）；
 - 这两列来自 2026-12-27 重新构建的 bridge（`pp_accuracy` / `pp_fc`）；旧缓存分析在重新分析前这两列显示 `—`；
