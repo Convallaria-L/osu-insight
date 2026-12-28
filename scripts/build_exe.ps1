@@ -59,7 +59,7 @@ $dist = Join-Path $root "dist\osu-insight"
 $exe = Join-Path $dist "osu-insight.exe"
 if (-not (Test-Path $exe)) { throw "build output missing: $exe" }
 # Ship the user-facing documentation (the README references docs/ images).
-foreach ($docFile in @("README.md", "THIRD_PARTY_NOTICES.md", "LICENSE")) {
+foreach ($docFile in @("README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md")) {
     $source = Join-Path $root $docFile
     if (Test-Path $source) {
         Copy-Item $source (Join-Path $dist $docFile) -Force

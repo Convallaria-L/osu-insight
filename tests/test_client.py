@@ -259,3 +259,53 @@ def test_get_scores_extended_pages_best_only():
         assert not any(path.endswith("/scores/recent") for path in seen_paths)
 
     asyncio.run(run())
+
+def test_fetch_missing_attributes_fills_only_bridge_gaps():
+    from app.ingest import Bundle, fetch_missing_attributes
+
+    calls = []
+
+    class Client:
+        async def get_attributes(self, beatmap_id, mods):
+            calls.append(beatmap_id)
+            return {
+                "attributes": {
+                    "star_rating": 5.5,
+                    "aim_difficulty": 2.5,
+                    "speed_difficulty": 2.0,
+                    "reading_difficulty": 1.0,
+                    "max_combo": 900,
+                }
+            }
+
+    class DB:
+        def __init__(self):
+            self.saved = []
+
+        def get_difficulty(self, *args):
+            return None
+
+        def save_difficulty(self, *args, **kwargs):
+            self.saved.append((args, kwargs))
+
+    bundle = Bundle(
+        user={},
+        scores=[
+            {"beatmap_id": 1, "mods_sig": "NM"},
+            {"beatmap_id": 2, "mods_sig": "HD"},
+            {"beatmap_id": 3, "mods_sig": "NM"},
+        ],
+        beatmaps={},
+        attributes={(2, "HD"): {"star_rating": 4.0}},
+    )
+    db = DB()
+    asyncio.run(
+        fetch_missing_attributes(
+            Client(), db, bundle, engine_version="api-test"
+        )
+    )
+    assert sorted(calls) == [1, 3]
+    assert bundle.attributes[(1, "NM")]["star_rating"] == 5.5
+    assert bundle.attributes[(2, "HD")]["star_rating"] == 4.0
+    assert (3, "NM") in bundle.attributes
+    assert len(db.saved) == 2

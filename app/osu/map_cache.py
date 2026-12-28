@@ -13,6 +13,7 @@ player can miss the whole Top100; sequential fetches took ~100 seconds.
 from __future__ import annotations
 
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -22,10 +23,11 @@ from app.config import ROOT
 
 OFFLINE_MAPS = ROOT / "data" / "offline_maps"
 MAP_CACHE = ROOT / "data" / "lazer_maps"
-USER_AGENT = "osu-insight/0.1 (beatmap cache)"
+USER_AGENT = "osu-insight/0.2 (beatmap cache)"
 
 DEFAULT_WORKERS = max(1, int(os.environ.get("OSU_INSIGHT_MAP_WORKERS", "6")))
 MIN_OSU_BYTES = 500
+DOWNLOAD_ATTEMPTS = 3
 
 
 def cached_map(beatmap_id: int, index: dict[str, str] | None = None) -> Path | None:
@@ -48,26 +50,53 @@ def cached_map(beatmap_id: int, index: dict[str, str] | None = None) -> Path | N
 
 
 def download_map(beatmap_id: int) -> Path | None:
-    """Fetch one .osu into the download cache. Never raises."""
-    target = MAP_CACHE / f"{beatmap_id}.osu"
-    try:
-        response = httpx.get(
-            f"https://osu.ppy.sh/osu/{beatmap_id}",
-            timeout=30,
-            headers={"User-Agent": USER_AGENT},
-            follow_redirects=True,
-        )
-        response.raise_for_status()
-    except Exception:
-        return None
+    """Fetch one .osu into the download cache. Never raises.
 
-    if len(response.content) <= MIN_OSU_BYTES:
+    The website can transiently return 429/5xx or drop a connection when a
+    fresh API analysis downloads many maps. Retry a few times with backoff so
+    one failed map does not silently lose its pp components and modded SR.
+    """
+    target = MAP_CACHE / f"{beatmap_id}.osu"
+    content: bytes | None = None
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            response = httpx.get(
+                f"https://osu.ppy.sh/osu/{beatmap_id}",
+                timeout=30,
+                headers={"User-Agent": USER_AGENT},
+                follow_redirects=True,
+            )
+            status = int(response.status_code)
+            if status == 429 or 500 <= status < 600:
+                if attempt < DOWNLOAD_ATTEMPTS:
+                    delay = 0.8 * attempt
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            delay = min(10.0, float(retry_after))
+                        except ValueError:
+                            pass
+                    time.sleep(delay)
+                    continue
+                return None
+            response.raise_for_status()
+            content = response.content
+            break
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt < DOWNLOAD_ATTEMPTS:
+                time.sleep(0.8 * attempt)
+                continue
+            return None
+        except Exception:
+            return None
+
+    if not content or len(content) <= MIN_OSU_BYTES:
         return None
 
     MAP_CACHE.mkdir(parents=True, exist_ok=True)
     temp = target.with_suffix(".osu.part")
     try:
-        temp.write_bytes(response.content)
+        temp.write_bytes(content)
         temp.replace(target)
     except OSError:
         return None

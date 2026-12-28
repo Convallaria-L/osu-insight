@@ -176,7 +176,7 @@ python -m venv .venv
 - 本地 lazer + stable 接入：`scripts/import_lazer.py` 读 `client.realm` 与 stable 的 `scores.db` + `osu!.db`，合并后跑官方引擎；Top 200 表带 `平台`（lazer / stable）列，显示总 pp 与 Aim/Speed/Reading 分量。
 - 桌面版：PyInstaller 窗口化单文件夹 EXE（`run_app.py` + `osu-insight.spec`），自带 PySide6 与 self-contained 官方引擎（不内置谱面文件，按需下载/缓存）；首次启动自动弹出原生引导绑定 API / 检测本地路径，设置页可随时重开；默认不依赖浏览器/HTTP。
 - 服务层：`app/services.py`（共享操作）+ `app/local_api.py`（桌面进程内后端，线程化任务）；`app/jobs.py` 的 `analyze_process` / `run_local_import` 供 FastAPI 与桌面端共用。
-- 测试：102 个，含 mock 完整 API 链路、扩展采集、缓存命中、并发下载、Top 200 表、模组/平台筛选、CL 忽略与 tags 分母、tags 自动补全/缓存合并、官方总分/准确率公式、API 平台判定、模组图标、stable 数据库解析、设置持久化、i18n 覆盖、主题切换、服务层/本地 API/本地任务外键回归、月度 bonus 与三维 pp 拆分（ACC/BONUS 单列）。
+- 测试：104 个，含 mock 完整 API 链路、扩展采集、缓存命中、并发下载、Top 200 表、模组/平台筛选、CL 忽略与 tags 分母、tags 自动补全/缓存合并、官方总分/准确率公式、API 平台判定、模组图标、stable 数据库解析、设置持久化、i18n 覆盖、主题切换、服务层/本地 API/本地任务外键回归、月度 bonus 与三维 pp 拆分（ACC/BONUS 单列）。
 
 ## API（FastAPI，可选；桌面版默认走进程内 LocalApi）
 
@@ -263,7 +263,7 @@ run_app.py             桌面版入口（同步资源 + 启动 Qt 窗口；--web
 osu-insight.spec       PyInstaller 配置
 poc/pp_probe.py        rosu-pp 性能/字段探针
 demo/bundle.json       演示数据（真实谱面 + 合成成绩）
-tests/                 102 个测试
+tests/                 104 个测试
 ```
 
 ## 测试
@@ -598,6 +598,21 @@ GET /api/v1/local/mod-filter?player=<id>&mode=official|all&include=HR&exclude=DT
 - 处理：把 [tools/osu-pp-bridge/osu-pp-bridge.csproj](tools/osu-pp-bridge/osu-pp-bridge.csproj) 里两个 `ppy.osu.Game*` 包升到 NuGet 最新（当前 `2026.1204.0`），执行 `dotnet build tools/osu-pp-bridge`，再点刷新或跑 `python scripts/import_all_players.py --offline`。
 - 现在脚本会直接提示：`client.realm returned 0 scores. The installed lazer Realm schema is likely newer than the ppy.osu.Game version ...`。
 - 2026-12-25 修复后实测：Realm 读到 3,349 条（Uzsoft 3,326），本地 official 1,318 条，与 API best 200 逐条对账 **max |Δ| = 0.0115 pp**（200/200 匹配）。
+
+**桌面版本地分析显示 `exit 1` / 本地重算失败（v0.2.1 增强诊断）**：
+
+- 失败详情现在会直接显示在错误页，并写入 `%LOCALAPPDATA%\osu-insight\logs\local_import.log`；
+- 同时检查 `logs/cli_error.log`、`logs/app.log`，请把这三个日志中最近一次的内容发给维护者；
+- 常见原因是 **osu!lazer 正在运行、`client.realm` 被占用**：退出 osu!lazer 后重试；复制 Realm 失败时新版会直接提示；
+- Realm 读取为 0 条时会明确提示 `client.realm returned 0 scores`，通常是 lazer Realm schema 比 bridge 编译的 `ppy.osu.Game` 新，需要更新 bridge 包；
+- 另有本地 `scores.db` 异常、磁盘空间不足、子进程被安全软件拦截等可能，日志会给出具体阶段。
+
+**API Top 200 部分行缺少三维分量 / SR 像无 mod（v0.2.1 修复）**：
+
+- 根因通常是首次分析时部分 `.osu` 谱面下载失败或官方 bridge 单条计算失败；此时旧的 API 属性跳过逻辑会让 SR 退回无 mod 的 beatmap 基础值；
+- 新版对谱面下载增加 **429/5xx/网络错误重试**，并优先使用本地 stable/lazer 谱面索引；
+- bridge 没算出的行会自动补取 osu! API 的 mods 难度属性，至少保证 SR 和难度形状是开 mod 后的值；
+- 如果三维 pp 分量仍为空，说明对应谱面文件无法取得/官方引擎无法计算该条成绩；点刷新重试，并查看 `%LOCALAPPDATA%\osu-insight\logs\app.log` 中 `unresolved beatmaps` / `bridge pp errors` 行。
 
 **报 `FOREIGN KEY constraint failed`（2026-12-27 修复）**：
 

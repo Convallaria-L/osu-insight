@@ -58,7 +58,16 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
         progress(0.40, f"解析 {len(beatmap_ids)} 张谱面（缺失并发下载）")
 
     started = time.perf_counter()
-    maps = resolve_maps(beatmap_ids)
+    stable_index = None
+    index_path = ROOT / "data" / "beatmap_index.json"
+    if index_path.exists():
+        try:
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stable_index = loaded
+        except (OSError, json.JSONDecodeError):
+            stable_index = None
+    maps = resolve_maps(beatmap_ids, index=stable_index)
     log.info(
         "resolved %d/%d beatmaps in %.1fs",
         len(maps),
@@ -88,9 +97,15 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
         valid_scores.append(score)
 
     resolved_ids = {int(score["beatmap_id"]) for score in valid_scores}
-    missing = len(beatmap_ids - resolved_ids)
+    missing_ids = sorted(beatmap_ids - resolved_ids)
+    missing = len(missing_ids)
     if missing:
-        bundle.warnings.append(f"{missing} 张谱面无法获取，对应成绩没有 pp 分量。")
+        sample = ", ".join(str(value) for value in missing_ids[:5])
+        suffix = "…" if missing > 5 else ""
+        bundle.warnings.append(
+            f"{missing} 张谱面无法获取，对应成绩没有 pp 分量（IDs: {sample}{suffix}）。请点刷新重试。"
+        )
+        log.warning("unresolved beatmaps: %s", ", ".join(str(value) for value in missing_ids))
 
     if not payload:
         bundle.warnings.append("没有可解析的谱面，API 三维技能模型不可用。")
@@ -123,10 +138,15 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
     output = json.loads(result.stdout[start:])
     results = output.get("results") or []
     errors = 0
+    error_messages: list[str] = []
 
     for score, item in zip(valid_scores, results):
         if item.get("error"):
             errors += 1
+            if len(error_messages) < 5:
+                error_messages.append(
+                    f"{score.get('beatmap_id')} ({score.get('mods_sig')}): {item.get('error')}"
+                )
             continue
         score["pp_aim"] = item.get("pp_aim")
         score["pp_speed"] = item.get("pp_speed")
@@ -147,5 +167,6 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
 
     if errors:
         bundle.warnings.append(f"{errors} 条成绩无法计算官方 pp 分量。")
+        log.warning("bridge pp errors: %s", " | ".join(error_messages))
     if progress:
         progress(0.60, "官方 pp 分量完成")

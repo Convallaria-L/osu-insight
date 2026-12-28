@@ -90,3 +90,31 @@ def test_resolve_maps_tolerates_download_failure(dirs, monkeypatch):
 def test_worker_count_is_configurable(monkeypatch):
     monkeypatch.setenv("OSU_INSIGHT_MAP_WORKERS", "3")
     assert map_cache.DEFAULT_WORKERS >= 1
+
+def test_download_map_retries_transient_rate_limit(dirs, monkeypatch):
+    _, cache = dirs
+    monkeypatch.setattr(map_cache.time, "sleep", lambda *_: None)
+
+    class Response:
+        def __init__(self, status, content=b"", headers=None):
+            self.status_code = status
+            self.content = content
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    responses = [
+        Response(429, headers={"Retry-After": "0"}),
+        Response(200, b"osu file format v14\n" + b"a" * 1000),
+    ]
+
+    def fake_get(*args, **kwargs):
+        return responses.pop(0)
+
+    monkeypatch.setattr(map_cache.httpx, "get", fake_get)
+    found = map_cache.download_map(42)
+    assert found == cache / "42.osu"
+    assert found.exists()
+    assert not responses

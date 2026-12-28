@@ -81,11 +81,22 @@ RANKED_STATUSES = {"Ranked", "Approved"}
 
 def copy_realm(source: Path) -> Path:
     target = Path(tempfile.gettempdir()) / "osu-client-copy.realm"
-    shutil.copy2(source, target)
-    return target
+    for attempt in range(1, 4):
+        try:
+            shutil.copy2(source, target)
+            return target
+        except OSError as exc:
+            if attempt < 3:
+                time.sleep(1.0 * attempt)
+                continue
+            raise RuntimeError(
+                f"无法复制 client.realm（{source}）：{exc}。"
+                "如果 osu!lazer 正在运行，请先退出 osu!lazer 再重试本地分析。"
+            ) from exc
+    raise RuntimeError(f"无法复制 client.realm：{source}")
 
 
-def export_local_maps(realm_copy: Path) -> None:
+def export_local_maps(realm_copy: Path, lazer_dir: Path | None = None) -> None:
     """Export the user's own lazer .osu files into the local map cache.
 
     Public releases no longer ship beatmap files.  On the first local analysis
@@ -96,7 +107,8 @@ def export_local_maps(realm_copy: Path) -> None:
     """
     if OFFLINE_MAPS.exists() and any(OFFLINE_MAPS.glob("*.osu")):
         return
-    lazer_dir = Path(os.environ.get("APPDATA", "")) / "osu"
+    if lazer_dir is None:
+        lazer_dir = Path(os.environ.get("APPDATA", "")) / "osu"
     if not lazer_dir.exists():
         return
     try:
@@ -774,11 +786,23 @@ def main() -> int:
         return 2
 
     print(f"realm: {realm}")
-    copy = copy_realm(realm)
+    try:
+        copy = copy_realm(realm)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(f"copy:  {copy}")
 
     dump = run_bridge(["--realm", str(copy)])
     all_scores = dump.get("scores") or []
+    if not all_scores:
+        print(
+            "ERROR: client.realm returned 0 scores. The installed lazer Realm schema "
+            "is likely newer than the bundled ppy.osu.Game (2026.1204.0), or the "
+            "Realm is unreadable. Update the bridge packages / try again after closing osu!lazer.",
+            file=sys.stderr,
+        )
+        return 2
     players = player_table(all_scores)
     print(f"local scores: {dump.get('total', len(all_scores))}; players: {len(players)}")
 
@@ -802,7 +826,7 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    export_local_maps(copy)
+    export_local_maps(copy, realm.parent)
 
     print(f"player: {username} ({user_id}), {len(player_scores)} scores")
 

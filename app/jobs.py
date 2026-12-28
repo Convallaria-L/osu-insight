@@ -17,7 +17,7 @@ from app.analysis.pp_components import enrich_bundle_pp_components
 from app.config import ROOT, Settings
 from app.db import Database
 from app.demo import load_demo_bundle
-from app.ingest import fetch_bundle
+from app.ingest import fetch_bundle, fetch_missing_attributes
 from app.osu.client import OsuClient
 
 log = logging.getLogger("osu_insight.jobs")
@@ -96,6 +96,16 @@ async def analyze_process(
             )
             progress(0.45, "计算官方 pp 分量（首次可能下载谱面）")
             await asyncio.to_thread(enrich_bundle_pp_components, bundle, progress)
+            # Bridge-resolved maps normally supply stars/aim/speed/reading.
+            # Fetch API attributes only for rows where the bridge had no map
+            # or errored, so modded SR never silently falls back to the base SR.
+            await fetch_missing_attributes(
+                client,
+                db,
+                bundle,
+                engine_version=engine_version,
+                progress=progress,
+            )
 
         db.upsert_user(bundle.user)
         db.add_snapshot(bundle.user)
@@ -131,6 +141,23 @@ def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
     command = local_import_command(player_id)
     attempts = 2
     last_error = ""
+    log_path = ROOT / "logs" / "local_import.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("", encoding="utf-8")
+        # Avoid showing a stale traceback from an earlier attempt.
+        (ROOT / "logs" / "cli_error.log").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def append_log(text: str) -> None:
+        try:
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(text)
+                if not text.endswith("\n"):
+                    handle.write("\n")
+        except OSError:
+            pass
 
     def run() -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -155,12 +182,37 @@ def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
                     else f"重算失败，正在重试（{attempt}/{attempts}）"
                 ),
             )
-            result = run()
+            append_log(f"===== attempt {attempt}/{attempts}: {' '.join(command)} =====")
+            try:
+                result = run()
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"本地导入子进程启动/执行失败：{exc}（日志：{log_path}）"
+                append_log(last_error)
+                log.warning("local recompute %s attempt %d/%d: %s", job_id, attempt, attempts, last_error)
+                continue
+            append_log(f"returncode: {result.returncode}")
+            if result.stdout:
+                append_log("--- stdout ---\n" + result.stdout)
+            if result.stderr:
+                append_log("--- stderr ---\n" + result.stderr)
             if result.returncode == 0:
                 db.update_job(job_id, status="done", progress=1.0, message="完成")
                 return
             tail = (result.stderr or result.stdout).strip().splitlines()[-25:]
-            last_error = "；".join(tail) or f"exit {result.returncode}"
+            extra = ""
+            if not tail:
+                cli_log = ROOT / "logs" / "cli_error.log"
+                if cli_log.exists():
+                    try:
+                        extra = cli_log.read_text(encoding="utf-8", errors="replace")[-2000:].strip()
+                    except OSError:
+                        extra = ""
+                if extra:
+                    append_log("--- cli_error.log ---\n" + extra)
+            last_error = "；".join(tail) or extra or f"exit {result.returncode}（无输出）"
+            last_error += f"（完整日志：{log_path}）"
+            if result.returncode == 1 and not (tail or extra):
+                last_error += "；常见原因：osu!lazer 正在运行占用 Realm、lazer 版本与官方引擎不匹配、磁盘空间不足。"
             log.warning(
                 "local recompute %s attempt %d/%d failed: %s",
                 job_id,

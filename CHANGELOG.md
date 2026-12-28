@@ -1,4 +1,25 @@
-# osu-insight v0.2.0
+# Changelog
+
+## v0.2.1 (2026-12-29)
+
+修复 v0.2.0 在另一台电脑上的 API/本地分析问题，版本号保持 0.2.x。
+
+### 修复与改进
+
+- API 首次分析缺少三维 pp 分量、SR 显示为无 mod 值：
+  - `.osu` 下载增加 429/5xx/网络瞬时错误重试；
+  - 优先使用本地 stable/lazer 谱面索引；
+  - bridge 未覆盖的成绩自动补取 osu! API 的 mods 难度属性，修正开 mod 后的 SR；
+  - 兜底失败时在警告/日志里列出缺失谱面 ID 与 bridge 错误。
+- 本地分析 `exit 1` 诊断增强：
+  - 错误页显示实际子进程输出并附带日志路径；
+  - 完整输出写入 `logs/local_import.log`，CLI 未捕获异常写入 `logs/cli_error.log`；
+  - `client.realm` 复制失败时重试并提示退出 osu!lazer；
+  - Realm 返回 0 条成绩时明确提示 lazer schema 与 bridge 版本不匹配；
+  - 修正非默认路径下 lazer 文件库的地图导出位置。
+- 测试增加到 104 个。
+
+## v0.2.0 (2026-12-28)
 
 首个公开版本（Windows 桌面版 + 可选浏览器前端）。
 

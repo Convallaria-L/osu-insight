@@ -40,6 +40,84 @@ def _attrs_from_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def fetch_missing_attributes(
+    client: OsuClient,
+    db: Database,
+    bundle: Bundle,
+    *,
+    engine_version: str,
+    progress: Progress | None = None,
+) -> None:
+    """Fetch API difficulty attributes only for scores the bridge could not do.
+
+    The bridge normally returns stars/aim/speed/reading in the same pass as the
+    pp components.  If a map download or bridge calculation fails, API
+    /beatmaps/{id}/attributes still gives the modded SR and difficulty shape;
+    without this fallback those rows would show the pre-mod beatmap SR.
+    """
+    needed: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for score in bundle.scores:
+        beatmap_id = int(score.get("beatmap_id") or 0)
+        mods_sig = str(score.get("mods_sig") or "")
+        if not beatmap_id:
+            continue
+        key = (beatmap_id, mods_sig)
+        if key in seen:
+            continue
+        attrs = bundle.attributes.get(key) or {}
+        if attrs.get("star_rating") is not None:
+            continue
+        seen.add(key)
+        needed.append(key)
+    if not needed:
+        return
+
+    if progress:
+        progress(0.61, f"补取难度属性 {len(needed)} 条")
+
+    semaphore = asyncio.Semaphore(4)
+
+    async def fetch_one(beatmap_id: int, mods_sig: str) -> tuple[int, str, dict[str, Any] | None, str]:
+        async with semaphore:
+            cached = db.get_difficulty(beatmap_id, "osu", mods_sig)
+            if cached and cached.get("engine_version") == engine_version:
+                return beatmap_id, mods_sig, _attrs_from_row(cached), ""
+            try:
+                payload = await client.get_attributes(beatmap_id, from_sig(mods_sig))
+                attrs = parse_attributes(payload)
+                db.save_difficulty(
+                    beatmap_id,
+                    "osu",
+                    mods_sig,
+                    attrs,
+                    source="api",
+                    engine_version=engine_version,
+                )
+                return beatmap_id, mods_sig, attrs, ""
+            except Exception as exc:  # noqa: BLE001
+                return beatmap_id, mods_sig, None, str(exc)
+
+    tasks = [asyncio.create_task(fetch_one(bid, sig)) for bid, sig in needed]
+    failures = 0
+    for index, task in enumerate(asyncio.as_completed(tasks), 1):
+        beatmap_id, mods_sig, attrs, error = await task
+        if attrs:
+            bundle.attributes[(beatmap_id, mods_sig)] = attrs
+        else:
+            failures += 1
+            if failures <= 3:
+                bundle.warnings.append(
+                    f"谱面 {beatmap_id} ({mods_sig}) 的 API 难度属性补取失败：{error}"
+                )
+        if progress:
+            progress(0.61 + 0.04 * index / len(needed), f"补取难度属性 {index}/{len(needed)}")
+    if failures > 3:
+        bundle.warnings.append(
+            f"共 {failures} 条成绩的难度属性补取失败（SR 可能退回无 mod 值）。"
+        )
+
+
 async def fetch_bundle(
     client: OsuClient,
     db: Database,

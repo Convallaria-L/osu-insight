@@ -18,6 +18,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -190,19 +191,37 @@ def prepare_home() -> None:
 
 def _run_cli(argv: list[str]) -> int:
     _, _, command, *rest = argv
-    prepare_home()
-    if command == "import-lazer":
-        sys.argv = ["import_lazer.py", *rest]
-        from scripts import import_lazer
+    try:
+        prepare_home()
+        if command == "import-lazer":
+            sys.argv = ["import_lazer.py", *rest]
+            from scripts import import_lazer
 
-        return int(import_lazer.main() or 0)
-    if command == "import-all":
-        sys.argv = ["import_all_players.py", *rest]
-        from scripts import import_all_players
+            return int(import_lazer.main() or 0)
+        if command == "import-all":
+            sys.argv = ["import_all_players.py", *rest]
+            from scripts import import_all_players
 
-        return int(import_all_players.main() or 0)
-    print(f"unknown --cli command: {command}", file=sys.stderr)
-    return 2
+            return int(import_all_players.main() or 0)
+        print(f"unknown --cli command: {command}", file=sys.stderr)
+        return 2
+    except SystemExit:
+        raise
+    except BaseException:
+        detail = traceback.format_exc()
+        try:
+            log_dir = HOME / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "cli_error.log").write_text(
+                f"command: {argv!r}\n{detail}\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
+        try:
+            print(detail, file=sys.stderr)
+        except Exception:
+            pass
+        return 1
 
 
 def _existing_instance(port: int) -> bool:
