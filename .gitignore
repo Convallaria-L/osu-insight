@@ -1,0 +1,43 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# .NET
+tools/**/bin/
+tools/**/obj/
+
+# 本地数据 / 缓存（只保留公开的 related_tags 种子缓存）
+data/*
+!data/related_tags.json
+*.db
+*.db-wal
+*.db-shm
+*.osu
+raw/
+logs/
+
+# 密钥
+.env
+.env.*
+!.env.example
+
+# 前端
+node_modules/
+web/dist/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 桌面版构建产物 / 本机设置
+tools/**/publish/
+settings.json

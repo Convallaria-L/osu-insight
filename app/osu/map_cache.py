@@ -1,0 +1,109 @@
+"""Local beatmap (.osu) resolution with concurrent downloads.
+
+Resolution order:
+    data/offline_maps/<id>.osu   (exported from lazer Realm, fully offline)
+    stable Songs index           (optional, passed in by the caller)
+    data/lazer_maps/<id>.osu     (download cache)
+    https://osu.ppy.sh/osu/<id>  (only when allow_download is true)
+
+Downloads run in a small thread pool because a first-time analysis of a new
+player can miss the whole Top100; sequential fetches took ~100 seconds.
+"""
+
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import httpx
+
+from app.config import ROOT
+
+OFFLINE_MAPS = ROOT / "data" / "offline_maps"
+MAP_CACHE = ROOT / "data" / "lazer_maps"
+USER_AGENT = "osu-insight/0.1 (beatmap cache)"
+
+DEFAULT_WORKERS = max(1, int(os.environ.get("OSU_INSIGHT_MAP_WORKERS", "6")))
+MIN_OSU_BYTES = 500
+
+
+def cached_map(beatmap_id: int, index: dict[str, str] | None = None) -> Path | None:
+    """Return an already-available .osu without touching the network."""
+    offline = OFFLINE_MAPS / f"{beatmap_id}.osu"
+    if offline.exists() and offline.stat().st_size > MIN_OSU_BYTES:
+        return offline
+
+    if index:
+        stable = index.get(str(beatmap_id))
+        if stable:
+            path = Path(stable)
+            if path.exists():
+                return path
+
+    download = MAP_CACHE / f"{beatmap_id}.osu"
+    if download.exists() and download.stat().st_size > MIN_OSU_BYTES:
+        return download
+    return None
+
+
+def download_map(beatmap_id: int) -> Path | None:
+    """Fetch one .osu into the download cache. Never raises."""
+    target = MAP_CACHE / f"{beatmap_id}.osu"
+    try:
+        response = httpx.get(
+            f"https://osu.ppy.sh/osu/{beatmap_id}",
+            timeout=30,
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+    except Exception:
+        return None
+
+    if len(response.content) <= MIN_OSU_BYTES:
+        return None
+
+    MAP_CACHE.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(".osu.part")
+    try:
+        temp.write_bytes(response.content)
+        temp.replace(target)
+    except OSError:
+        return None
+    return target
+
+
+def resolve_maps(
+    beatmap_ids: list[int] | set[int],
+    *,
+    index: dict[str, str] | None = None,
+    allow_download: bool = True,
+    workers: int = DEFAULT_WORKERS,
+) -> dict[int, Path]:
+    """Resolve many beatmap ids, downloading the missing ones concurrently."""
+    resolved: dict[int, Path] = {}
+    pending: list[int] = []
+
+    for beatmap_id in {int(value) for value in beatmap_ids if value}:
+        found = cached_map(beatmap_id, index)
+        if found:
+            resolved[beatmap_id] = found
+        elif allow_download:
+            pending.append(beatmap_id)
+
+    if not pending:
+        return resolved
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending)))) as pool:
+        futures = {pool.submit(download_map, beatmap_id): beatmap_id for beatmap_id in pending}
+        for future in as_completed(futures):
+            beatmap_id = futures[future]
+            try:
+                path = future.result()
+            except Exception:  # noqa: BLE001 - one bad map must not kill the batch
+                path = None
+            if path:
+                resolved[beatmap_id] = path
+
+    return resolved

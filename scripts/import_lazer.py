@@ -1,0 +1,1173 @@
+"""Import local osu!lazer scores for a specific player and compute official pp.
+
+Pipeline:
+    client.realm (copy)
+      -> osu-pp-bridge --realm          (scores + stats + mods + user)
+      -> select --player
+      -> map beatmap ids to local .osu
+      -> osu-pp-bridge <batch.json>     (official pp for every score)
+      -> two analysis payloads:
+           data/local_official.json     only website-pp-eligible scores
+           data/local_all.json          all local scores (with eligibility flags)
+
+Usage:
+    python scripts/import_lazer.py --list-players
+    python scripts/import_lazer.py --player 12345
+    python scripts/import_lazer.py --player "PlayerName" --limit 3000
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+
+# Keep child console programs (bridge, CLI helpers) from flashing a
+# console window when the windowed Qt app spawns them on Windows.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+import sys
+import tempfile
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.analysis.pipeline import analyze, tag_statistics  # noqa: E402
+from app.bridge import bridge_command  # noqa: E402
+from app.config import ROOT, settings  # noqa: E402
+from app.ingest import Bundle  # noqa: E402
+from app.osu.mods import canonical  # noqa: E402
+from app.osu.map_cache import resolve_maps  # noqa: E402
+from app.osu.related_tags import extract_tags, load_cache, save_cache, tags_for  # noqa: E402
+from app.osu.stable_db import (  # noqa: E402
+    clean_mods_mask,
+    default_stable_dir,
+    load_stable,
+    mods_acronyms,
+    rank_letter,
+    score_accuracy,
+    stable_beatmap_path,
+)
+
+MAP_CACHE = ROOT / "data" / "lazer_maps"
+OFFLINE_MAPS = ROOT / "data" / "offline_maps"
+OUT_OFFICIAL = ROOT / "data" / "local_official.json"
+OUT_ALL = ROOT / "data" / "local_all.json"
+OUT_DEFAULT = ROOT / "data" / "local_analysis.json"
+OUT_PLAYER = ROOT / "data" / "local_player.json"
+OUT_PLAYS_OFFICIAL = ROOT / "data" / "local_plays_official.json"
+OUT_PLAYS_ALL = ROOT / "data" / "local_plays_all.json"
+
+# ppy.osu.Game package version compiled into tools/osu-pp-bridge. Must be >= the
+# installed lazer Realm schema version, otherwise Realm migrates to an older
+# schema and dumpRealm() returns 0 scores.
+ENGINE_VERSION = "2026.1204.0"
+INDEX_CACHE = ROOT / "data" / "beatmap_index.json"
+PUBLIC_CACHE = ROOT / "data" / "public_pp_cache.json"
+USER_AGENT = "osu-insight/0.1 (local lazer import)"
+
+PP_MODS = {"HD", "HR", "DT", "NC", "HT", "FL", "EZ", "NF", "SD", "PF", "SO", "TD", "CL", "V2", "AL"}
+UNRANKED_MODS = {"DA", "RX", "BR", "DP", "WU", "WD", "AS", "NR", "DC", "MR", "MG", "RP", "TR"}
+DEFAULT_RATES = {"DT": 1.5, "NC": 1.5, "HT": 0.75}
+RANKED_STATUSES = {"Ranked", "Approved"}
+
+
+def copy_realm(source: Path) -> Path:
+    target = Path(tempfile.gettempdir()) / "osu-client-copy.realm"
+    shutil.copy2(source, target)
+    return target
+
+
+def export_local_maps(realm_copy: Path) -> None:
+    """Export the user's own lazer .osu files into the local map cache.
+
+    Public releases no longer ship beatmap files.  On the first local analysis
+    we can rebuild the map cache from the user's own lazer installation, which
+    avoids downloading thousands of maps from osu.ppy.sh and keeps analysis
+    offline for maps the user already owns.  Failure is non-fatal: the normal
+    download path still works.
+    """
+    if OFFLINE_MAPS.exists() and any(OFFLINE_MAPS.glob("*.osu")):
+        return
+    lazer_dir = Path(os.environ.get("APPDATA", "")) / "osu"
+    if not lazer_dir.exists():
+        return
+    try:
+        payload = run_bridge(
+            ["--export-maps", str(realm_copy), str(lazer_dir), str(OFFLINE_MAPS)]
+        )
+        print(
+            f"local maps exported: {payload.get('exported', '?')} "
+            f"(missing {payload.get('missing', '?')})",
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - map downloads remain available
+        print(f"WARNING: could not export local lazer maps: {exc}", file=sys.stderr)
+
+
+def run_bridge(args: list[str], timeout: int = 3600) -> dict:
+    command = bridge_command(args)
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=NO_WINDOW,
+    )
+    text = result.stdout or ""
+    if result.returncode not in (0, 1):
+        raise RuntimeError(
+            f"bridge failed ({result.returncode}):\n{text}\n{result.stderr or ''}"
+        )
+    if not text.strip():
+        # A detached/parentless server can hand the child unusable stdio; make
+        # the failure explicit instead of crashing on None.
+        detail = f"rc={result.returncode}, stderr={result.stderr or '(empty)'}"
+        log_path = ROOT / "data" / "import_lazer_error.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                f"command: {command}\n{detail}\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
+        raise RuntimeError(f"bridge produced no output ({detail})\n见 {log_path}")
+
+    start = text.find("{")
+    if start < 0:
+        raise RuntimeError(f"bridge produced no JSON:\n{text}\n{result.stderr or ''}")
+    return json.loads(text[start:])
+
+
+def play_index(records: list[dict]) -> list[dict]:
+    """Compact per-score rows used by the mod-filter endpoint."""
+    rows = []
+    for record in records:
+        beatmap = record.get("beatmap") or {}
+        mods = record.get("mods") or []
+        rows.append(
+            {
+                "score_id": record["id"],
+                "beatmap_id": record["beatmap_id"],
+                "title": beatmap.get("title"),
+                "artist": beatmap.get("artist"),
+                "version": beatmap.get("version"),
+                "sr": record.get("attributes", {}).get("star_rating"),
+                "mods": "".join(
+                    str(item.get("acronym") or "") for item in mods
+                ) or "NM",
+                "acc": record.get("accuracy"),
+                "pp": record.get("pp"),
+                "combo": record.get("max_combo"),
+                "max_combo": int(record.get("attributes", {}).get("max_combo") or 0),
+                "miss": record.get("nmiss"),
+                "ended_at": record.get("ended_at"),
+                "platform": record.get("platform", "lazer"),
+            }
+        )
+    return rows
+
+
+def read_osu(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    section = ""
+    metadata: dict[str, str] = {}
+    difficulty: dict[str, str] = {}
+    bpm = 0.0
+    last_time = 0
+    circles = sliders = spinners = 0
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            continue
+        if not stripped or stripped.startswith("//"):
+            continue
+
+        if section == "Metadata" and ":" in stripped:
+            key, value = stripped.split(":", 1)
+            metadata[key.strip()] = value.strip()
+        elif section == "Difficulty" and ":" in stripped:
+            key, value = stripped.split(":", 1)
+            difficulty[key.strip()] = value.strip()
+        elif section == "TimingPoints":
+            parts = stripped.split(",")
+            if len(parts) >= 2 and bpm <= 0:
+                try:
+                    beat_length = float(parts[1])
+                except ValueError:
+                    continue
+                if beat_length > 0:
+                    bpm = 60000.0 / beat_length
+        elif section == "HitObjects":
+            parts = stripped.split(",")
+            if len(parts) < 4:
+                continue
+            try:
+                time_ms = int(parts[2])
+                object_type = int(parts[3])
+            except ValueError:
+                continue
+            last_time = max(last_time, time_ms)
+            if object_type & 8:
+                spinners += 1
+            elif object_type & 2:
+                sliders += 1
+            elif object_type & 1:
+                circles += 1
+
+    def number(key: str, fallback: float = 0.0) -> float:
+        try:
+            return float(difficulty.get(key, fallback))
+        except ValueError:
+            return fallback
+
+    od = number("OverallDifficulty")
+    ar = number("ApproachRate", od)
+    total_length = max(1, last_time // 1000 + 3)
+    beatmap_id = metadata.get("BeatmapID", "")
+    beatmapset_id = metadata.get("BeatmapSetID", "")
+
+    return {
+        "id": int(beatmap_id) if beatmap_id.isdigit() else None,
+        "beatmapset_id": int(beatmapset_id) if beatmapset_id.isdigit() else None,
+        "mode": "osu",
+        "status": "ranked",
+        "artist": metadata.get("Artist") or "Unknown",
+        "title": metadata.get("Title") or path.stem,
+        "creator": metadata.get("Creator") or "",
+        "version": metadata.get("Version") or "",
+        "star_rating": 0.0,
+        "bpm": round(bpm, 2),
+        "ar": round(ar, 2),
+        "od": round(od, 2),
+        "cs": round(number("CircleSize"), 2),
+        "hp": round(number("HPDrainRate"), 2),
+        "drain_time": total_length,
+        "total_length": total_length,
+        "max_combo": 0,
+        "count_circles": circles,
+        "count_sliders": sliders,
+        "count_spinners": spinners,
+        "ranked_date": None,
+        "tags": metadata.get("Tags") or "",
+    }
+
+
+def build_index(refresh: bool = False) -> dict[str, str]:
+    if INDEX_CACHE.exists() and not refresh:
+        return json.loads(INDEX_CACHE.read_text(encoding="utf-8"))
+
+    songs = Path(os.environ.get("LOCALAPPDATA", "")) / "osu!" / "Songs"
+    index: dict[str, str] = {}
+    if songs.exists():
+        for path in songs.rglob("*.osu"):
+            try:
+                meta = read_osu(path)
+            except Exception:
+                continue
+            if meta.get("id"):
+                index[str(meta["id"])] = str(path)
+
+    INDEX_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    INDEX_CACHE.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    return index
+
+
+def resolve_map(beatmap_id: int, index: dict[str, str], *, allow_download: bool = True) -> Path | None:
+    offline = OFFLINE_MAPS / f"{beatmap_id}.osu"
+    if offline.exists() and offline.stat().st_size > 500:
+        return offline
+
+    cached = index.get(str(beatmap_id))
+    if cached and Path(cached).exists():
+        return Path(cached)
+
+    # Previously downloaded maps must be usable even with --offline.
+    download_cache = MAP_CACHE / f"{beatmap_id}.osu"
+    if download_cache.exists() and download_cache.stat().st_size > 500:
+        return download_cache
+
+    if not allow_download:
+        return None
+
+    MAP_CACHE.mkdir(parents=True, exist_ok=True)
+    target = MAP_CACHE / f"{beatmap_id}.osu"
+    if target.exists() and target.stat().st_size > 500:
+        return target
+
+    try:
+        response = httpx.get(
+            f"https://osu.ppy.sh/osu/{beatmap_id}",
+            timeout=30,
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+    except Exception:
+        return None
+    if len(response.content) < 500:
+        return None
+    target.write_bytes(response.content)
+    return target
+
+
+def mods_of(score: dict) -> list[dict]:
+    try:
+        mods = json.loads(score.get("mods_json") or "[]")
+    except json.JSONDecodeError:
+        return []
+    return mods if isinstance(mods, list) else []
+
+
+def eligibility(score: dict) -> tuple[bool, str]:
+    """Whether osu!web would count this score for pp, and why not."""
+    status = score.get("beatmap_status")
+    if status not in RANKED_STATUSES:
+        return False, f"map {status or 'unknown'}"
+    if (score.get("online_id") or -1) <= 0:
+        return False, "no online score"
+
+    for mod in mods_of(score):
+        acronym = str(mod.get("acronym") or "").upper()
+        if acronym in UNRANKED_MODS:
+            return False, f"mod {acronym}"
+        if acronym not in PP_MODS:
+            return False, f"mod {acronym}"
+        if acronym in DEFAULT_RATES:
+            settings = mod.get("settings") or {}
+            rate = settings.get("speed_change")
+            if rate is not None:
+                try:
+                    if abs(float(rate) - DEFAULT_RATES[acronym]) > 1e-6:
+                        return False, f"custom rate {acronym} {rate}"
+                except (TypeError, ValueError):
+                    return False, f"custom rate {acronym}"
+
+    return True, ""
+
+
+def stable_eligibility(status: str, online_id: int, acronyms: list[str]) -> tuple[bool, str]:
+    """Same pp-eligibility rules, for osu!stable scores.db rows."""
+    if status not in RANKED_STATUSES:
+        return False, f"map {status or 'unknown'}"
+    if (online_id or 0) <= 0:
+        return False, "no online score"
+    for acronym in acronyms:
+        if acronym in UNRANKED_MODS:
+            return False, f"mod {acronym}"
+        if acronym not in PP_MODS:
+            return False, f"mod {acronym}"
+    return True, ""
+
+
+def fetch_missing_related_tags(ids: set[int]) -> tuple[int, int]:
+    """Fetch related_tags for missing mapsets of the Top 200, if API is configured.
+
+    Returns (missing_count, unresolved_count).  The cache is shared with API
+    analyses and the manual fetch_related_tags.py script.
+    """
+    cache = load_cache()
+    missing = sorted({int(item) for item in ids if item and str(int(item)) not in cache})
+    if not missing:
+        return 0, 0
+    if not settings.api_configured:
+        print(
+            f"related tags: {len(missing)} mapsets missing; API not configured, skipped",
+            flush=True,
+        )
+        return len(missing), len(missing)
+    from scripts.reconcile_api import api_get, get_token
+
+    try:
+        token = get_token(settings.osu_client_id, settings.osu_client_secret)
+    except Exception as exc:  # noqa: BLE001
+        print(f"related tags: token failed: {exc}", file=sys.stderr)
+        return len(missing), len(missing)
+    errors = 0
+    for index, beatmapset_id in enumerate(missing, 1):
+        try:
+            cache[str(beatmapset_id)] = extract_tags(
+                api_get(token, f"/beatmapsets/{beatmapset_id}")
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            if errors <= 5:
+                print(
+                    f"related tags [{index}/{len(missing)}] {beatmapset_id}: ERROR {exc}",
+                    file=sys.stderr,
+                )
+        if index % 10 == 0 or index == len(missing):
+            save_cache(cache)
+        print(
+            f"related tags [{index}/{len(missing)}] {beatmapset_id}",
+            flush=True,
+        )
+        if index < len(missing):
+            time.sleep(1.05)
+    return len(missing), errors
+
+
+def refresh_tag_fields(result: dict, cache: dict[str, list[str]]) -> None:
+    rows = [
+        {
+            "beatmap_id": play.get("beatmap_id"),
+            "related_tags": cache.get(str(play.get("beatmapset_id")), []),
+        }
+        for play in result.get("top_plays") or []
+    ]
+    total, tagged, frequencies = tag_statistics(rows)
+    result["tag_total"] = total
+    result["tag_sample"] = tagged
+    result["tag_base"] = total
+    result["tag_frequencies"] = frequencies
+
+
+def fetch_public_pp(score_id: int, cache: dict[str, float | None]) -> float | None:
+    key = str(score_id)
+    if key in cache:
+        return cache[key]
+
+    try:
+        response = httpx.get(
+            f"https://osu.ppy.sh/scores/{score_id}",
+            timeout=30,
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        match = re.search(
+            r'<script id="json-show" type="application/json">\s*(.*?)\s*</script>',
+            response.text,
+            re.S,
+        )
+        value = None
+        if match:
+            payload = json.loads(html.unescape(match.group(1)))
+            value = payload.get("pp")
+    except Exception:
+        value = None
+
+    cache[key] = value
+    return value
+
+
+def player_table(scores: list[dict]) -> list[tuple[int, str, int]]:
+    counts: Counter[tuple[int, str]] = Counter()
+    for score in scores:
+        user_id = int(score.get("user_id") or 0)
+        username = str(score.get("username") or "")
+        if username:
+            counts[(user_id, username)] += 1
+    return [(uid, name, count) for (uid, name), count in counts.most_common()]
+
+
+def select_player(scores: list[dict], query: str | None) -> tuple[int, str, list[dict]]:
+    players = player_table(scores)
+    if not players:
+        raise RuntimeError("client.realm contains no scores with a username")
+
+    if query:
+        needle = query.strip().lstrip("@")
+        for user_id, username, _ in players:
+            if needle.isdigit() and user_id == int(needle):
+                return user_id, username, [s for s in scores if int(s.get("user_id") or 0) == user_id]
+            if username.lower() == needle.lower():
+                return user_id, username, [s for s in scores if int(s.get("user_id") or 0) == user_id]
+        listing = ", ".join(f"{username}({uid})" for uid, username, _ in players)
+        raise RuntimeError(f"player not found: {query}; available: {listing}")
+
+    user_id, username, _ = players[0]
+    print(f"no --player given; selected most active player: {username} ({user_id})")
+    return user_id, username, [s for s in scores if int(s.get("user_id") or 0) == user_id]
+
+
+def build_bundle(
+    user: dict,
+    records: list[dict],
+    *,
+    warnings: list[str],
+) -> Bundle:
+    beatmaps: dict[int, dict] = {}
+    attributes: dict[tuple[int, str], dict] = {}
+    scores: list[dict] = []
+
+    for record in records:
+        beatmap_id = int(record["beatmap_id"])
+        beatmaps[beatmap_id] = record["beatmap"]
+        attributes[(beatmap_id, record["mods_sig"])] = record["attributes"]
+        scores.append(
+            {
+                "id": record["id"],
+                "user_id": user["id"],
+                "beatmap_id": beatmap_id,
+                "ruleset": "osu",
+                "mods": record["mods"],
+                "mods_sig": record["mods_sig"],
+                "pp": record["pp"],
+                "accuracy": record["accuracy"],
+                # Per-score official pp components (the attributes map is keyed
+                # by beatmap + mods and is shared by all attempts on the map, so
+                # score-dependent values like pp_accuracy / pp_fc must live on
+                # the score itself).
+                "pp_aim": (record.get("attributes") or {}).get("pp_aim"),
+                "pp_speed": (record.get("attributes") or {}).get("pp_speed"),
+                "pp_reading": (record.get("attributes") or {}).get("pp_reading"),
+                "pp_accuracy": (record.get("attributes") or {}).get("pp_accuracy"),
+                "pp_fc": (record.get("attributes") or {}).get("pp_fc"),
+                "max_combo": record["max_combo"],
+                "n300": record["n300"],
+                "n100": record["n100"],
+                "n50": record["n50"],
+                "nmiss": record["nmiss"],
+                "nkatu": 0,
+                "ngeki": 0,
+                "rank": record["rank"],
+                "total_score": record["total_score"],
+                "is_perfect_combo": False,
+                "is_lazer": record.get("is_lazer", True),
+                "platform": record.get("platform", "lazer"),
+                "ended_at": record["ended_at"],
+                "pp_eligible": record["pp_eligible"],
+                "exclude_reason": record["exclude_reason"],
+            }
+        )
+
+    return Bundle(
+        user=dict(user),
+        scores=scores,
+        beatmaps=beatmaps,
+        attributes=attributes,
+        source="local-lazer",
+        warnings=list(warnings),
+    )
+
+
+def postprocess(result: dict, records: list[dict], *, mode: str, user: dict) -> dict:
+    by_id = {record["id"]: record for record in records}
+    recomputed = result["career"]["pp_recomputed"] or 0
+
+    result["user"]["pp"] = recomputed
+    result["user"]["username"] = user["username"]
+    result["career"]["pp"] = recomputed
+    result["career"]["pp_delta_pct"] = None
+    result["career"]["global_rank"] = None
+    result["career"]["country_rank"] = None
+    result["career"]["play_count"] = user.get("play_count")
+    result["meta"]["source"] = "local-lazer"
+    result["meta"]["local"] = True
+    result["meta"]["mode"] = mode
+    result["meta"]["player"] = {"id": user["id"], "username": user["username"]}
+
+    for play in result["top_plays"]:
+        record = by_id.get(play["score_id"], {})
+        play["engine_pp"] = play["pp"]
+        play["api_pp"] = None
+        play["pp_delta"] = None
+        play["pp_eligible"] = bool(record.get("pp_eligible", True))
+        play["exclude_reason"] = record.get("exclude_reason", "")
+        play["beatmap_status"] = record.get("beatmap_status")
+        play["platform"] = record.get("platform") or (
+            "lazer" if play.get("is_lazer") else "stable"
+        )
+
+    return result
+
+
+def import_stable_records(
+    username: str,
+    *,
+    stable_dir: Path | None = None,
+    no_stable: bool = False,
+) -> tuple[list[dict], dict]:
+    """Read osu!stable scores.db + osu!.db, run the engine, return records + info."""
+    info: dict = {
+        "available": False,
+        "dir": "",
+        "scores": 0,
+        "resolved": 0,
+        "computed": 0,
+        "eligible": 0,
+        "missing_maps": 0,
+        "errors": 0,
+    }
+    if no_stable:
+        return [], info
+
+    data = load_stable(stable_dir)
+    info["dir"] = data.get("dir") or ""
+    info["available"] = bool(data.get("available"))
+    maps = data.get("maps") or {}
+    raw = [
+        s
+        for s in (data.get("scores") or [])
+        if s.get("mode") == 0
+        and str(s.get("username") or "").strip().lower() == username.strip().lower()
+    ]
+    info["scores"] = len(raw)
+    if not raw:
+        return [], info
+
+    stable_root = Path(info["dir"])
+    prepared: list[tuple] = []
+    bridge_input: dict = {"scores": []}
+    for idx, sc in enumerate(raw):
+        meta_info = maps.get(sc.get("map_hash") or "")
+        if not meta_info:
+            info["missing_maps"] += 1
+            continue
+        path = stable_beatmap_path(stable_root, meta_info)
+        if not path:
+            info["missing_maps"] += 1
+            continue
+        online_id = int(sc.get("online_id") or 0)
+        status = meta_info.get("status") or "Unknown"
+        acronyms = mods_acronyms(sc.get("mods") or 0)
+        eligible, reason = stable_eligibility(status, online_id, acronyms)
+        bm_id = int(meta_info.get("beatmap_id") or 0)
+        if bm_id <= 0:
+            # Unsubmitted maps (BeatmapID 0): keep a stable synthetic key.
+            bm_id = -abs(int(str(sc.get("map_hash") or "0")[:8], 16) or (idx + 1))
+        bridge_input["scores"].append(
+            {
+                "beatmap_path": str(path),
+                "beatmap_id": bm_id,
+                "mods": int(sc.get("mods") or 0),
+                "n300": int(sc.get("count300") or 0),
+                "n100": int(sc.get("count100") or 0),
+                "n50": int(sc.get("count50") or 0),
+                "nmiss": int(sc.get("countmiss") or 0),
+                "max_combo": int(sc.get("maxcombo") or 0),
+                "total_score": int(sc.get("score") or 0),
+                "is_legacy": True,
+            }
+        )
+        prepared.append(
+            (idx, sc, meta_info, path, bm_id, status, eligible, reason, acronyms, online_id)
+        )
+
+    info["resolved"] = len(prepared)
+    if not prepared:
+        return [], info
+
+    input_path = ROOT / "data" / "local_stable_bridge_input.json"
+    input_path.write_text(json.dumps(bridge_input, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"stable: {info['scores']} scores, {len(prepared)} resolved; running engine...")
+    output = run_bridge([str(input_path)])
+    results = output.get("results") or []
+    (ROOT / "data" / "local_stable_bridge_results.json").write_text(
+        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    records: list[dict] = []
+    for i, item in enumerate(prepared):
+        if i >= len(results):
+            break
+        result = results[i]
+        if result.get("error"):
+            info["errors"] += 1
+            continue
+        idx, sc, meta_info, path, bm_id, status, eligible, reason, acronyms, online_id = item
+        meta = read_osu(path)
+        meta["id"] = bm_id
+        set_id = int(meta_info.get("beatmapset_id") or 0)
+        meta["beatmapset_id"] = set_id if set_id > 0 else None
+        meta["related_tags"] = tags_for(meta.get("beatmapset_id"))
+        meta["star_rating"] = result.get("stars") or 0
+        meta["max_combo"] = int(result.get("max_combo") or 0)
+        acc = score_accuracy(
+            int(sc.get("count300") or 0),
+            int(sc.get("count100") or 0),
+            int(sc.get("count50") or 0),
+            int(sc.get("countmiss") or 0),
+        )
+        timestamp = sc.get("timestamp")
+        ended_at = timestamp.isoformat() if hasattr(timestamp, "isoformat") else None
+        records.append(
+            {
+                "id": online_id if online_id > 0 else -(100000 + idx),
+                "beatmap_id": bm_id,
+                "mods": [{"acronym": a} for a in acronyms],
+                "mods_sig": canonical(acronyms).sig,
+                "pp": result.get("pp"),
+                "accuracy": round(acc, 2),
+                "max_combo": int(sc.get("maxcombo") or 0),
+                "n300": int(sc.get("count300") or 0),
+                "n100": int(sc.get("count100") or 0),
+                "n50": int(sc.get("count50") or 0),
+                "nmiss": int(sc.get("countmiss") or 0),
+                "rank": rank_letter(acc, int(sc.get("countmiss") or 0), bool(sc.get("perfect"))),
+                "total_score": int(sc.get("score") or 0),
+                "ended_at": ended_at,
+                "pp_eligible": eligible,
+                "exclude_reason": reason,
+                "beatmap_status": status,
+                "platform": "stable",
+                "is_lazer": False,
+                "beatmap": meta,
+                "attributes": {
+                    "star_rating": result.get("stars"),
+                    "aim": result.get("aim"),
+                    "speed": result.get("speed"),
+                    "reading": result.get("reading"),
+                    "flashlight": result.get("flashlight"),
+                    "slider_factor": result.get("slider_factor"),
+                    "max_combo": result.get("max_combo"),
+                    "ar": meta.get("ar"),
+                    "od": meta.get("od"),
+                    "pp_aim": result.get("pp_aim"),
+                    "pp_speed": result.get("pp_speed"),
+                    "pp_accuracy": result.get("pp_accuracy"),
+                    "pp_reading": result.get("pp_reading"),
+                    "pp_fc": result.get("pp_fc"),
+                },
+            }
+        )
+    info["computed"] = len(records)
+    info["eligible"] = sum(1 for record in records if record["pp_eligible"])
+    return records, info
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--player", help="username or numeric user id")
+    parser.add_argument("--list-players", action="store_true")
+    parser.add_argument(
+        "--list-output",
+        type=Path,
+        default=None,
+        help="also write the --list-players table to this file (windowed builds)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="max scores to compute (0 = all candidates; default)",
+    )
+    parser.add_argument("--realm", type=Path, default=None)
+    parser.add_argument("--refresh-index", action="store_true")
+    parser.add_argument("--no-reconcile", action="store_true")
+    parser.add_argument("--offline", action="store_true", help="only use data/offline_maps / stable Songs")
+    parser.add_argument("--no-stable", action="store_true", help="skip osu!stable (scores.db) merge")
+    parser.add_argument(
+        "--stable-dir",
+        type=Path,
+        default=None,
+        help="osu!stable folder (default %%LOCALAPPDATA%%\\osu!)",
+    )
+    args = parser.parse_args()
+
+    realm = args.realm or Path(os.environ.get("APPDATA", "")) / "osu" / "client.realm"
+    if not realm.exists():
+        print(f"ERROR: client.realm not found: {realm}", file=sys.stderr)
+        return 2
+
+    print(f"realm: {realm}")
+    copy = copy_realm(realm)
+    print(f"copy:  {copy}")
+
+    dump = run_bridge(["--realm", str(copy)])
+    all_scores = dump.get("scores") or []
+    players = player_table(all_scores)
+    print(f"local scores: {dump.get('total', len(all_scores))}; players: {len(players)}")
+
+    if args.list_players:
+        lines = []
+        for user_id, username, count in players:
+            line = f"  {user_id:>10}  {username:<24}  {count} scores"
+            print(line)
+            lines.append(line)
+        if args.list_output is not None:
+            try:
+                args.list_output.parent.mkdir(parents=True, exist_ok=True)
+                args.list_output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        return 0
+
+    try:
+        user_id, username, player_scores = select_player(all_scores, args.player)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    export_local_maps(copy)
+
+    print(f"player: {username} ({user_id}), {len(player_scores)} scores")
+
+    candidates = []
+    for score in player_scores:
+        if score.get("ruleset") != "osu":
+            continue
+        if score.get("is_legacy"):
+            continue
+        if not score.get("beatmap_id") or int(score["beatmap_id"]) <= 1:
+            continue
+        if not score.get("star_rating"):
+            continue
+        candidates.append(score)
+
+    candidates.sort(
+        key=lambda s: (s.get("star_rating") or 0) * ((s.get("accuracy") or 0) / 100.0) ** 2,
+        reverse=True,
+    )
+    eligible_candidates = [score for score in candidates if eligibility(score)[0]]
+    ineligible_candidates = [score for score in candidates if not eligibility(score)[0]]
+    if args.limit and args.limit > 0:
+        # Keep all eligible scores first, then fill with ineligible ones.
+        selected = eligible_candidates[: args.limit]
+        if len(selected) < args.limit:
+            selected += ineligible_candidates[: args.limit - len(selected)]
+        if len(candidates) > args.limit:
+            print(
+                f"WARNING: --limit {args.limit} truncated {len(candidates) - args.limit} "
+                f"of {len(candidates)} candidate scores (use --limit 0 for all)"
+            )
+    else:
+        selected = eligible_candidates + ineligible_candidates
+    official_count = sum(1 for score in selected if eligibility(score)[0])
+    print(f"candidates: {len(candidates)}; selected: {len(selected)}; officially eligible: {official_count}")
+
+    index = build_index(refresh=args.refresh_index)
+    print(f"beatmap index: {len(index)} maps")
+
+    if not args.offline:
+        prefetch = resolve_maps(
+            [int(score["beatmap_id"]) for score in selected], index=index
+        )
+        print(f"maps prefetched: {len(prefetch)} / {len(selected)}")
+
+    bridge_input = {"scores": []}
+    selected_meta: list[tuple[dict, Path, bool, str]] = []
+
+    for score in selected:
+        beatmap_path = resolve_map(
+            int(score["beatmap_id"]), index, allow_download=not args.offline
+        )
+        if not beatmap_path:
+            continue
+        stats = json.loads(score.get("statistics_json") or "{}")
+        eligible, reason = eligibility(score)
+        bridge_input["scores"].append(
+            {
+                "beatmap_path": str(beatmap_path),
+                "beatmap_id": int(score["beatmap_id"]),
+                "mods_json": score.get("mods_json") or "[]",
+                "statistics": stats,
+                "max_combo": int(score.get("max_combo") or 0),
+                "total_score": int(score.get("total_score") or 0),
+                "accuracy": (score.get("accuracy") or 0) / 100.0,
+                "is_legacy": False,
+            }
+        )
+        selected_meta.append((score, beatmap_path, eligible, reason))
+
+    print(f"maps resolved for pp: {len(bridge_input['scores'])}")
+    if not bridge_input["scores"]:
+        print("ERROR: no scores selected", file=sys.stderr)
+        return 2
+
+    input_path = ROOT / "data" / "local_bridge_input.json"
+    input_path.write_text(json.dumps(bridge_input, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"bridge input: {input_path} ({input_path.stat().st_size} bytes)")
+
+    print("running official engine (this may take a while)...")
+    output = run_bridge([str(input_path)])
+    results = output.get("results") or []
+    (ROOT / "data" / "local_bridge_results.json").write_text(
+        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"bridge results: {len(results)}")
+
+    records: list[dict] = []
+    errors = 0
+
+    for i, (score, beatmap_path, eligible, reason) in enumerate(selected_meta):
+        if i >= len(results):
+            break
+        result = results[i]
+        if result.get("error"):
+            errors += 1
+            continue
+
+        beatmap_id = int(score["beatmap_id"])
+        meta = read_osu(beatmap_path)
+        meta["id"] = beatmap_id
+        meta["related_tags"] = tags_for(meta.get("beatmapset_id"))
+        meta["star_rating"] = result.get("stars") or 0
+        meta["max_combo"] = int(result.get("max_combo") or 0)
+
+        mods = mods_of(score)
+        mods_sig = canonical(mods).sig
+        stats = json.loads(score.get("statistics_json") or "{}")
+
+        records.append(
+            {
+                "id": int(score.get("online_id")) if (score.get("online_id") or -1) > 0 else -(i + 1),
+                "beatmap_id": beatmap_id,
+                "mods": mods,
+                "mods_sig": mods_sig,
+                "pp": result.get("pp"),
+                "accuracy": result.get("accuracy"),
+                "max_combo": int(score.get("max_combo") or 0),
+                "n300": int(stats.get("great") or 0),
+                "n100": int(stats.get("ok") or 0),
+                "n50": int(stats.get("meh") or 0),
+                "nmiss": int(stats.get("miss") or 0),
+                "rank": score.get("rank"),
+                "total_score": int(score.get("total_score") or 0),
+                "ended_at": score.get("date"),
+                "pp_eligible": eligible,
+                "exclude_reason": reason,
+                "beatmap_status": score.get("beatmap_status"),
+                "platform": "lazer",
+                "is_lazer": True,
+                "beatmap": meta,
+                "attributes": {
+                    "star_rating": result.get("stars"),
+                    "aim": result.get("aim"),
+                    "speed": result.get("speed"),
+                    "reading": result.get("reading"),
+                    "flashlight": result.get("flashlight"),
+                    "slider_factor": result.get("slider_factor"),
+                    "max_combo": result.get("max_combo"),
+                    "ar": meta.get("ar"),
+                    "od": meta.get("od"),
+                    "pp_aim": result.get("pp_aim"),
+                    "pp_speed": result.get("pp_speed"),
+                    "pp_accuracy": result.get("pp_accuracy"),
+                    "pp_reading": result.get("pp_reading"),
+                    "pp_fc": result.get("pp_fc"),
+                },
+            }
+        )
+
+    # Merge osu!stable local scores (scores.db + osu!.db) for the same username.
+    try:
+        stable_records, stable_info = import_stable_records(
+            username,
+            stable_dir=args.stable_dir,
+            no_stable=args.no_stable,
+        )
+    except Exception as exc:  # keep lazer results even if the stable db is odd
+        print(f"WARNING: stable merge failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        stable_records, stable_info = [], {
+            "available": False,
+            "dir": "",
+            "scores": 0,
+            "resolved": 0,
+            "computed": 0,
+            "eligible": 0,
+            "missing_maps": 0,
+            "errors": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if stable_records:
+        records.extend(stable_records)
+        print(
+            f"stable merged: {len(stable_records)} computed "
+            f"({stable_info.get('eligible', 0)} pp-eligible)"
+        )
+
+    if not records:
+        print("ERROR: no pp results", file=sys.stderr)
+        return 2
+
+    official_records = [record for record in records if record["pp_eligible"]]
+    excluded_reasons = Counter(record["exclude_reason"] for record in records if not record["pp_eligible"])
+
+    base_user = {
+        "id": user_id,
+        "username": username,
+        "country_code": next((s.get("country_code") for s in player_scores if s.get("country_code")), None),
+        "avatar_url": None,
+        "pp": None,
+        "global_rank": None,
+        "country_rank": None,
+        "accuracy": None,
+        "play_count": len(player_scores) + int(stable_info.get("scores") or 0),
+        "play_time": None,
+        "level": None,
+        "rank_history": [],
+    }
+
+    def user_for(records_for_mode: list[dict]) -> dict:
+        result = dict(base_user)
+        result["accuracy"] = round(
+            sum(record["accuracy"] for record in records_for_mode) / max(1, len(records_for_mode)), 2
+        )
+        return result
+
+    official_user = user_for(official_records)
+    all_user = user_for(records)
+
+    common_warnings = [
+        f"本地成绩：lazer {len(player_scores)} 条 + stable {int(stable_info.get('scores') or 0)} 条"
+        f"（合并后参与计算 {len(records)} 条）。",
+        "career.pp 是这些本地成绩按官网规则重算的结果，不是账号官方总分。",
+        f"官方引擎：ppy.osu.Game {ENGINE_VERSION}。",
+    ]
+    if stable_info.get("missing_maps"):
+        common_warnings.append(
+            f"stable 有 {stable_info['missing_maps']} 条成绩找不到本地谱面文件（osu!.db / Songs），已跳过。"
+        )
+    if stable_info.get("error"):
+        common_warnings.append(f"stable 读取失败：{stable_info['error']}")
+
+    official_bundle = build_bundle(
+        official_user,
+        official_records,
+        warnings=common_warnings
+        + [f"按官网口径排除了 {len(records) - len(official_records)} 条不可计 pp 的成绩。"],
+    )
+    official_result = analyze(
+        official_bundle,
+        engine_version=f"ppy.osu.Game@{ENGINE_VERSION}",
+        algorithm_epoch="2026-07",
+        demo=False,
+    )
+    official_result = postprocess(official_result, official_records, mode="official", user=official_user)
+    official_result["meta"].update(
+        {
+            "pp_policy": "official",
+            "total_local_scores": len(player_scores) + int(stable_info.get("scores") or 0),
+            "computed": len(records),
+            "pp_eligible": len(official_records),
+            "excluded": len(records) - len(official_records),
+            "excluded_reasons": dict(excluded_reasons),
+            "bridge_errors": errors,
+            "sources": ["lazer"] + (["stable"] if stable_info.get("scores") else []),
+            "stable": stable_info,
+            "lazer_scores": len(player_scores),
+        }
+    )
+
+    all_bundle = build_bundle(
+        all_user,
+        records,
+        warnings=common_warnings
+        + [
+            f"当前为“包含全部成绩”模式：{len(records) - len(official_records)} 条官网不计 pp 的成绩也纳入了表现分统计，结果仅作本地参考。"
+        ],
+    )
+    all_result = analyze(
+        all_bundle,
+        engine_version=f"ppy.osu.Game@{ENGINE_VERSION}",
+        algorithm_epoch="2026-07",
+        demo=False,
+    )
+    all_result = postprocess(all_result, records, mode="all", user=all_user)
+    all_result["meta"].update(
+        {
+            "pp_policy": "all",
+            "total_local_scores": len(player_scores) + int(stable_info.get("scores") or 0),
+            "computed": len(records),
+            "pp_eligible": len(official_records),
+            "excluded": len(records) - len(official_records),
+            "excluded_reasons": dict(excluded_reasons),
+            "bridge_errors": errors,
+            "sources": ["lazer"] + (["stable"] if stable_info.get("scores") else []),
+            "stable": stable_info,
+            "lazer_scores": len(player_scores),
+        }
+    )
+
+    # Complete related_tags for the Top 200 mapsets.  API mode does this in
+    # fetch_bundle; local mode fetches here so tags don't silently stay partial.
+    tag_mapsets: set[int] = set()
+    for result in (official_result, all_result):
+        for play in result.get("top_plays") or []:
+            if play.get("beatmapset_id"):
+                tag_mapsets.add(int(play["beatmapset_id"]))
+    _tag_missing, tag_unresolved = fetch_missing_related_tags(tag_mapsets)
+    tag_cache = load_cache()
+    for result in (official_result, all_result):
+        refresh_tag_fields(result, tag_cache)
+        if tag_unresolved:
+            result.setdefault("warnings", []).append(
+                f"{tag_unresolved} 个谱面集的 related_tags 尚未缓存，标签统计可能不完整；"
+                "下次重新分析会重试。"
+            )
+
+    if not args.no_reconcile:
+        cache: dict[str, float | None] = {}
+        if PUBLIC_CACHE.exists():
+            try:
+                cache = json.loads(PUBLIC_CACHE.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                cache = {}
+
+        checked = 0
+        for play in official_result["top_plays"][:8]:
+            score_id = play.get("score_id")
+            if not score_id or score_id <= 0:
+                continue
+            official = fetch_public_pp(int(score_id), cache)
+            if official is not None:
+                play["api_pp"] = official
+                play["pp_delta"] = round(play["engine_pp"] - official, 2)
+                checked += 1
+            time.sleep(1.05)
+
+        by_id = {play["score_id"]: play for play in official_result["top_plays"]}
+        for play in all_result["top_plays"]:
+            source = by_id.get(play["score_id"])
+            if source and source.get("api_pp") is not None:
+                play["api_pp"] = source["api_pp"]
+                play["pp_delta"] = round(play["engine_pp"] - source["api_pp"], 2)
+
+        official_result["meta"]["public_pp_checked"] = checked
+        all_result["meta"]["public_pp_checked"] = checked
+        PUBLIC_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    OUT_OFFICIAL.write_text(json.dumps(official_result, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_ALL.write_text(json.dumps(all_result, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_DEFAULT.write_text(json.dumps(official_result, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_PLAYS_OFFICIAL.write_text(
+        json.dumps(play_index(official_records), ensure_ascii=False), encoding="utf-8"
+    )
+    OUT_PLAYS_ALL.write_text(
+        json.dumps(play_index(records), ensure_ascii=False), encoding="utf-8"
+    )
+    OUT_PLAYER.write_text(
+        json.dumps(
+            {
+                "id": user_id,
+                "username": username,
+                "total_scores": len(player_scores) + int(stable_info.get("scores") or 0),
+                "lazer_scores": len(player_scores),
+                "stable_scores": int(stable_info.get("scores") or 0),
+                "computed": len(records),
+                "pp_eligible": len(official_records),
+                "excluded": len(records) - len(official_records),
+                "excluded_reasons": dict(excluded_reasons),
+                "stable": stable_info,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    print(f"official: {len(official_records)} scores, career {official_result['career']['pp']:.2f}")
+    print(f"all:      {len(records)} scores, career {all_result['career']['pp']:.2f}")
+    print(f"excluded: {len(records) - len(official_records)} ({dict(excluded_reasons)})")
+    print(f"errors:   {errors}")
+    print(f"wrote:    {OUT_OFFICIAL}")
+    print(f"wrote:    {OUT_ALL}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

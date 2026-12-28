@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from app.config import ROOT
+from app.ingest import Bundle
+
+DEMO_PATH = ROOT / "demo" / "bundle.json"
+DEMO_USER_ID = 9_990_001
+
+
+def load_demo_bundle(path: Path | None = None) -> Bundle:
+    source = path or DEMO_PATH
+    raw: dict[str, Any] = json.loads(source.read_text(encoding="utf-8"))
+    beatmaps = {int(key): value for key, value in raw["beatmaps"].items()}
+    attributes = {
+        (int(item["beatmap_id"]), str(item["mods_sig"])): item
+        for item in raw["attributes"]
+    }
+    return Bundle(
+        user=raw["user"],
+        scores=raw["scores"],
+        beatmaps=beatmaps,
+        attributes=attributes,
+        source="demo",
+        warnings=[],
+    )

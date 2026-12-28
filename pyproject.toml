@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osu-insight"
+version = "0.2.0"
+description = "Analyze osu! scores and player skill: official pp, six-axis profile, top plays."
+license = {text = "MIT"}
+classifiers = ["License :: OSI Approved :: MIT License"]
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+    "pydantic-settings>=2.4",
+]
+
+[project.optional-dependencies]
+demo = ["rosu-pp-py>=4.0.2"]
+dev = ["pytest>=8", "ruff>=0.6"]
+desktop = ["PySide6>=6.6"]
+
+[tool.setuptools.packages.find]
+include = ["app*", "desktop*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

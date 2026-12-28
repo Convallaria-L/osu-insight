@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import subprocess
+
+# Keep child console programs (bridge, CLI helpers) from flashing a
+# console window when the windowed Qt app spawns them on Windows.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+import sys
+import uuid
+from pathlib import Path
+
+from app.analysis.pipeline import analyze
+from app.bridge import bridge_available
+from app.analysis.pp_components import enrich_bundle_pp_components
+from app.config import ROOT, Settings
+from app.db import Database
+from app.demo import load_demo_bundle
+from app.ingest import fetch_bundle
+from app.osu.client import OsuClient
+
+log = logging.getLogger("osu_insight.jobs")
+
+LOCAL_IMPORT = ROOT / "scripts" / "import_all_players.py"
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def local_import_command(player_id: int | None) -> list[str]:
+    """Command that re-runs the local lazer/stable import in this environment."""
+    if FROZEN:
+        command = [sys.executable, "--cli", "import-all"]
+    else:
+        command = [sys.executable, "-u", str(LOCAL_IMPORT)]
+    if player_id is not None:
+        command += ["--player", str(player_id)]
+    return command
+
+
+def create_local_job(db: Database, player_id: int | None) -> str:
+    """Create a ``recompute_local`` job row.
+
+    ``jobs.user_id`` has a foreign key to ``users(id)``.  Local lazer/stable
+    players are not rows in ``users`` (that table holds API profiles), so a
+    local job must keep ``user_id`` NULL - otherwise SQLite rejects the insert
+    with "FOREIGN KEY constraint failed" on a fresh database.
+    """
+    job_id = uuid.uuid4().hex
+    db.create_job(job_id, "recompute_local", user_id=None)
+    return job_id
+
+
+def _progress_cb(db: Database, job_id: str):
+    def progress(pct: float, message: str) -> None:
+        try:
+            db.update_job(job_id, progress=max(0.01, min(0.99, pct)), message=message)
+        except Exception:  # noqa: BLE001 - progress must never break a job
+            log.debug("progress update failed for %s", job_id, exc_info=True)
+
+    return progress
+
+
+async def analyze_process(
+    db: Database,
+    settings: Settings,
+    job_id: str,
+    username: str,
+    demo: bool = False,
+) -> None:
+    """Whole analysis job (API or demo): fetch → pp components → analyze → store.
+
+    Used by both the FastAPI JobManager and the Qt desktop app's LocalApi.
+    """
+    db.update_job(job_id, status="running", progress=0.01, message="开始")
+    progress = _progress_cb(db, job_id)
+    client: OsuClient | None = None
+
+    try:
+        if demo:
+            bundle = load_demo_bundle()
+            engine_version = "demo-rosu-pp-py@4.0.2"
+        else:
+            engine_version = f"api-{settings.algorithm_epoch}"
+            client = OsuClient(settings)
+            # The official bridge returns difficulty attributes (stars/aim/
+            # speed/reading/...) in the same pass that computes pp components.
+            # Use that instead of up to 200 extra API attribute requests.
+            use_bridge_attributes = bridge_available()
+            bundle = await fetch_bundle(
+                client,
+                db,
+                username,
+                engine_version=engine_version,
+                progress=progress,
+                fetch_attributes=not use_bridge_attributes,
+            )
+            progress(0.45, "计算官方 pp 分量（首次可能下载谱面）")
+            await asyncio.to_thread(enrich_bundle_pp_components, bundle, progress)
+
+        db.upsert_user(bundle.user)
+        db.add_snapshot(bundle.user)
+
+        result = analyze(
+            bundle,
+            engine_version=engine_version,
+            algorithm_epoch=settings.algorithm_epoch,
+            demo=demo,
+        )
+        db.save_analysis(int(bundle.user["id"]), "profile", engine_version, result)
+        db.update_job(
+            job_id,
+            status="done",
+            progress=1.0,
+            message="完成",
+            user_id=int(bundle.user["id"]),
+        )
+    except Exception as exc:  # noqa: BLE001 - surface the message to the UI
+        log.exception("analysis job %s failed", job_id)
+        db.update_job(job_id, status="failed", error=str(exc), message="失败")
+    finally:
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+
+
+def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
+    """Re-run scripts/import_all_players.py (one player or all) as a subprocess."""
+    db.update_job(job_id, status="running", progress=0.05, message="读取 Realm")
+    command = local_import_command(player_id)
+    attempts = 2
+    last_error = ""
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1800,
+            creationflags=NO_WINDOW,
+        )
+
+    try:
+        for attempt in range(1, attempts + 1):
+            db.update_job(
+                job_id,
+                progress=0.2,
+                message=(
+                    "官方引擎重算（可能需要 1-2 分钟）"
+                    if attempt == 1
+                    else f"重算失败，正在重试（{attempt}/{attempts}）"
+                ),
+            )
+            result = run()
+            if result.returncode == 0:
+                db.update_job(job_id, status="done", progress=1.0, message="完成")
+                return
+            tail = (result.stderr or result.stdout).strip().splitlines()[-25:]
+            last_error = "；".join(tail) or f"exit {result.returncode}"
+            log.warning(
+                "local recompute %s attempt %d/%d failed: %s",
+                job_id,
+                attempt,
+                attempts,
+                last_error,
+            )
+        raise RuntimeError(last_error)
+    except Exception as exc:  # noqa: BLE001 - surface to UI
+        log.exception("local recompute %s failed", job_id)
+        db.update_job(job_id, status="failed", error=str(exc), message="失败")
+
+
+class JobManager:
+    def __init__(self, db: Database, client: OsuClient, settings: Settings) -> None:
+        self._db = db
+        self._client = client
+        self._settings = settings
+        self._tasks: dict[str, asyncio.Task] = {}
+
+    async def start(self, username: str, *, demo: bool = False) -> str:
+        job_id = uuid.uuid4().hex
+        self._db.create_job(job_id, "analyze_player")
+        task = asyncio.create_task(
+            analyze_process(self._db, self._settings, job_id, username, demo)
+        )
+        self._tasks[job_id] = task
+        task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
+        return job_id
+
+    async def start_local_recompute(self, player_id: int | None) -> str:
+        """Re-run scripts/import_all_players.py (one player, or all players)."""
+        job_id = create_local_job(self._db, player_id)
+        task = asyncio.create_task(
+            asyncio.to_thread(run_local_import, self._db, job_id, player_id)
+        )
+        self._tasks[job_id] = task
+        task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
+        return job_id
+
+    def get(self, job_id: str) -> dict | None:
+        return self._db.get_job(job_id)
+
+    async def shutdown(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

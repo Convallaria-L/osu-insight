@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from app.db import Database
+from app.osu.client import OsuClient
+from app.osu.mods import canonical, from_sig
+from app.osu.parse import parse_attributes, parse_beatmap, parse_score, parse_user
+from app.osu.related_tags import extract_tags, load_cache, save_cache
+
+Progress = Callable[[float, str], None]
+
+
+@dataclass
+class Bundle:
+    user: dict[str, Any]
+    scores: list[dict[str, Any]]
+    beatmaps: dict[int, dict[str, Any]]
+    attributes: dict[tuple[int, str], dict[str, Any]]
+    source: str = "api"
+    warnings: list[str] = field(default_factory=list)
+
+
+def _attrs_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "star_rating": row.get("star_rating"),
+        "aim": row.get("aim"),
+        "speed": row.get("speed"),
+        "reading": row.get("reading"),
+        "flashlight": row.get("flashlight"),
+        "speed_note_count": row.get("speed_note_count"),
+        "slider_factor": row.get("slider_factor"),
+        "aim_slider_factor": row.get("aim_top_weighted_slider_factor"),
+        "speed_slider_factor": row.get("speed_top_weighted_slider_factor"),
+        "max_combo": row.get("max_combo"),
+        "ar": row.get("ar"),
+        "od": row.get("od"),
+    }
+
+
+async def fetch_bundle(
+    client: OsuClient,
+    db: Database,
+    username: str,
+    *,
+    engine_version: str,
+    progress: Progress | None = None,
+    fetch_attributes: bool = True,
+) -> Bundle:
+    def report(pct: float, message: str) -> None:
+        if progress:
+            progress(pct, message)
+
+    warnings: list[str] = []
+
+    report(0.03, "读取玩家资料")
+    raw_user = await client.get_user(username)
+    user = parse_user(raw_user)
+    if not user["id"]:
+        raise ValueError("无法解析玩家 id")
+
+    report(0.08, "读取成绩（best 最多 200，不含 recent）")
+    raw_scores = await client.get_scores_extended(user["id"], best_pages=2, recent_limit=0)
+    scores: list[dict[str, Any]] = []
+    for raw in raw_scores:
+        if not raw.get("beatmap"):
+            continue
+        parsed = parse_score(raw)
+        if not parsed.get("beatmap_id"):
+            continue
+        parsed["user_id"] = parsed.get("user_id") or user["id"]
+        mods = canonical(parsed["mods"])
+        parsed["mods_sig"] = mods.sig
+        scores.append(parsed)
+
+    if not scores:
+        warnings.append("该玩家没有可用的 best 成绩（可能未上传成绩或处于 restricted 状态）。")
+
+    beatmap_ids: list[int] = []
+    seen_maps: set[int] = set()
+    for score in scores:
+        bid = int(score["beatmap_id"])
+        if bid not in seen_maps:
+            seen_maps.add(bid)
+            beatmap_ids.append(bid)
+
+    report(0.15, f"读取 {len(beatmap_ids)} 张谱面")
+    beatmaps: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(beatmap_ids), 50):
+        chunk = beatmap_ids[start : start + 50]
+        for raw in await client.get_beatmaps(chunk):
+            parsed = parse_beatmap(raw)
+            if parsed.get("id"):
+                beatmaps[int(parsed["id"])] = parsed
+                db.upsert_beatmap(parsed)
+
+    # fall back to the beatmap embedded in each score
+    for score in scores:
+        bid = int(score["beatmap_id"])
+        if bid not in beatmaps:
+            embedded = parse_beatmap(score.get("beatmap") or {})
+            if embedded.get("id"):
+                beatmaps[bid] = embedded
+                db.upsert_beatmap(embedded)
+            else:
+                warnings.append(f"谱面 {bid} 的元数据缺失。")
+
+    # related_tags are not included in score/beatmap payloads and are cached
+    # separately.  Fetch any missing mapsets so API analyses don't silently
+    # under-count tagged (or untagged) maps.  Successful empty results are also
+    # cached to avoid re-fetching mapsets that genuinely have no tags.
+    tag_cache = load_cache()
+    mapsets = sorted(
+        {
+            int(beatmap["beatmapset_id"])
+            for beatmap in beatmaps.values()
+            if beatmap.get("beatmapset_id")
+        }
+    )
+    missing_mapsets = [mid for mid in mapsets if str(mid) not in tag_cache]
+    tag_errors = 0
+    if missing_mapsets:
+        report(0.18, f"补全谱面标签（{len(missing_mapsets)} 个谱面集）…")
+        # Use the client's 60/min limiter with a few concurrent requests so the
+        # 1-second spacing is actually utilized instead of waiting for each
+        # response serially.  The limiter still keeps us within API limits.
+        semaphore = asyncio.Semaphore(4)
+
+        async def fetch_one(beatmapset_id: int) -> tuple[int, list[str] | None, str]:
+            async with semaphore:
+                try:
+                    data = await client.get_beatmapset(beatmapset_id)
+                    return beatmapset_id, extract_tags(data), ""
+                except Exception as exc:  # noqa: BLE001 - keep the analysis running
+                    return beatmapset_id, None, str(exc)
+
+        tasks = [asyncio.create_task(fetch_one(mid)) for mid in missing_mapsets]
+        for index, task in enumerate(asyncio.as_completed(tasks), 1):
+            beatmapset_id, tags, error = await task
+            if tags is None:
+                tag_errors += 1
+                if tag_errors <= 3:
+                    warnings.append(
+                        f"谱面集 {beatmapset_id} 的 related_tags 获取失败：{error}"
+                    )
+            else:
+                tag_cache[str(beatmapset_id)] = tags
+            if index % 10 == 0 or index == len(missing_mapsets):
+                save_cache(tag_cache)
+            report(
+                0.18 + 0.06 * index / len(missing_mapsets),
+                f"补全谱面标签 {index}/{len(missing_mapsets)}",
+            )
+        if tag_errors > 3:
+            warnings.append(
+                f"共 {tag_errors} 个谱面集的 related_tags 获取失败，下次分析会重试。"
+            )
+    for beatmap in beatmaps.values():
+        beatmap["related_tags"] = tag_cache.get(str(beatmap.get("beatmapset_id")), [])
+
+    attributes: dict[tuple[int, str], dict[str, Any]] = {}
+    if fetch_attributes:
+        report(0.25, "读取难度属性（按 谱面 × mods 缓存）")
+        unique: list[tuple[int, str]] = []
+        seen_keys: set[tuple[int, str]] = set()
+        for score in scores:
+            key = (int(score["beatmap_id"]), str(score["mods_sig"]))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique.append(key)
+
+        attributes: dict[tuple[int, str], dict[str, Any]] = {}
+        fetched = 0
+        total = max(1, len(unique))
+        for idx, (beatmap_id, mods_sig) in enumerate(unique):
+            cached = db.get_difficulty(beatmap_id, "osu", mods_sig)
+            if cached and cached.get("engine_version") == engine_version:
+                attributes[(beatmap_id, mods_sig)] = _attrs_from_row(cached)
+                continue
+
+            mods = from_sig(mods_sig)
+            try:
+                payload = await client.get_attributes(beatmap_id, mods)
+            except Exception as exc:  # one bad map must not kill the whole analysis
+                warnings.append(f"谱面 {beatmap_id} ({mods_sig}) 难度属性获取失败：{exc}")
+                continue
+
+            attrs = parse_attributes(payload)
+            attributes[(beatmap_id, mods_sig)] = attrs
+            db.save_difficulty(
+                beatmap_id,
+                "osu",
+                mods_sig,
+                attrs,
+                source="api",
+                engine_version=engine_version,
+            )
+            fetched += 1
+            if fetched % 5 == 0 or idx == total - 1:
+                report(0.25 + 0.7 * (idx + 1) / total, f"难度属性 {idx + 1}/{total}")
+
+    else:
+        report(0.90, "难度属性由官方引擎计算")
+    report(0.97, "写入数据库")
+    db.upsert_user(user)
+    db.add_snapshot(user)
+    for score in scores:
+        db.upsert_score(score)
+
+    report(1.0, "完成")
+    return Bundle(
+        user=user,
+        scores=scores,
+        beatmaps=beatmaps,
+        attributes=attributes,
+        source="api",
+        warnings=warnings,
+    )

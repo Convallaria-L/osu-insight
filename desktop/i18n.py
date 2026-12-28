@@ -1,0 +1,429 @@
+"""Tiny i18n layer for the Qt desktop UI.
+
+Keys are the Simplified-Chinese source strings (so zh_CN needs no table).
+zh_TW uses a generated per-string table + a character-map fallback; English uses
+an explicit table plus regex patterns for backend-generated messages with
+numbers (warnings, job progress, errors).
+
+The tables in ``i18n_tw.py`` are generated at development time (see
+``scripts/generate_i18n_tw.py``); no third-party translator is needed at runtime.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+LANGUAGES: list[tuple[str, str]] = [
+    ("zh_CN", "简体中文"),
+    ("zh_TW", "繁體中文"),
+    ("en", "English"),
+]
+_LANGUAGE_CODES = {code for code, _ in LANGUAGES}
+_current = "zh_CN"
+
+try:  # generated character map (safe import at runtime)
+    from desktop.i18n_tw import TW_CHAR_MAP as _TW_CHAR_MAP
+except Exception:  # pragma: no cover - fallback when table is missing
+    _TW_CHAR_MAP = {}
+
+# Common Taiwan wording preferences applied before the character map.
+_TW_PHRASES = {
+    "配置文件": "設定檔",
+    "设置": "設定",
+    "只读": "唯讀",
+    "运行": "執行",
+    "配置": "設定",
+    "默认": "預設",
+    "网络": "網路",
+    "数据": "資料",
+    "信息": "資訊",
+    "文件": "檔案",
+    "软件": "軟體",
+    "服务器": "伺服器",
+    "加载": "載入",
+    "视频": "影片",
+    "保存": "儲存",
+    "全局": "全域",
+    "在线": "線上",
+    "本地": "本機",
+    "账号": "帳號",
+}
+
+# ---------------------------------------------------------------------------
+# English table for static UI strings (keys = zh_CN source strings)
+# ---------------------------------------------------------------------------
+EN: dict[str, str] = {
+    # generic / common
+    "无数据": "No data",
+    "居中": "centered",
+    "重试": "Retry",
+    "设置": "Settings",
+    "返回主页": "Back to home",
+    "正在分析…": "Analyzing…",
+    "准备中": "Preparing…",
+    "出错了": "Something went wrong",
+    "请输入 osu! 用户名": "Please enter an osu! username",
+    "重新计算各项数据": "Recompute everything",
+    "刷新": "Refresh",
+    "清除": "Clear",
+    "清空": "Clear",
+    "筛选": "Filter",
+    "筛选模组": "Filter mods",
+    "选择成绩平台": "Choose platform",
+    "仅 stable": "stable only",
+    "仅 lazer": "lazer only",
+    "全部": "All",
+    "完成": "Done",
+    "失败": "Failed",
+    "排队中": "Queued",
+    "开始": "Started",
+    "重置": "Reset",
+    # topbar
+    "浅色": "Light",
+    "深色": "Dark",
+    "切换到浅色模式": "Switch to light mode",
+    "切换到深色模式": "Switch to dark mode",
+    "界面语言": "Interface language",
+    "绑定 osu! API / 查看本地路径状态": "Bind osu! API / local path status",
+    # home
+    "OSU! INSIGHT · 玩家成绩查询与分析": "OSU! INSIGHT · PLAYER SCORE ANALYSIS",
+    "查询玩家的": "Inspect a player's",
+    "成绩与实力": "\u00a0scores & skill",
+    "输入 osu! 用户名，拉取官方 best 200，用官方 ppy.osu.Game 引擎重算 pp，"
+    "拆解三维技能、Mods、Tags 与分布。": "Enter an osu! username: fetch the official best 200, recompute pp with the official ppy.osu.Game engine, and break down the 3-axis skills, mods, tags and distributions.",
+    "输入 osu! 用户名，例如 @mrekk": "osu! username, e.g. @mrekk",
+    "搜索": "Search",
+    "分析本地成绩": "Analyze local scores",
+    "读取本机 lazer（client.realm）与 stable（scores.db）的本地成绩，"
+    "合并后按官方规则重算 pp，显示 Top 200 与平台来源。": "Reads your local lazer (client.realm) and stable (scores.db) scores, merges them, recomputes pp with the official rules and shows the Top 200 with platform origin.",
+    "本地运行 · 只读公开数据 · 与 osu! / ppy Pty Ltd 无隶属关系": "Runs locally · public data only · not affiliated with osu! / ppy Pty Ltd",
+    "osu! insight · local first": "osu! insight · local first",
+    "数据来自 osu! API v2 · 估算值均标注可信度": "Data from osu! API v2 · estimates are labelled",
+    # dashboard: banners / player / metrics
+    "当前为演示数据：真实 .osu 谱面 + 合成成绩 + rosu-pp，不代表任何真实玩家。": "Demo data: real .osu maps + synthetic scores + rosu-pp; not a real player.",
+    "本地成绩": "Local scores",
+    "仅官方计分": "Official pp only",
+    "包含全部成绩": "All scores",
+    "本地重算": "Local recompute",
+    "无法对账": "Cannot reconcile",
+    "官方 pp 已对齐": "Official pp aligned",
+    "performance points": "performance points",
+    "本地成绩 · {plays} plays": "Local scores · {plays} plays",
+    "全球 #{rank} · {country} · {plays} plays": "Global #{rank} · {country} · {plays} plays",
+    "全球 #{rank} · {plays} plays": "Global #{rank} · {plays} plays",
+    "本地成绩 · {plays} plays": "Local scores · {plays} plays",
+    "全球排名": "Global rank",
+    "国家 #{rank}": "Country #{rank}",
+    "准确率": "Accuracy",
+    "游玩次数": "Play count",
+    "计分成绩 {n} 条": "{n} scored plays",
+    "最高单曲 pp": "Top play pp",
+    "Top20 平均 {sr}★": "Top 20 avg {sr}★",
+    "表现分": "PP total",
+    "最高 SR": "Max SR",
+    "有效成绩 {n} 条": "{n} valid scores",
+    "资料页 hit_accuracy（官方口径）": "Profile hit_accuracy (official)",
+    "每图最佳成绩按 0.95^i 加权平均（与官方总准确率同口径）": "Best score per map, 0.95^i weighted mean (same as official overall accuracy)",
+    # skills / mods / tags / charts
+    "三维技能模型": "3-axis skill model",
+    "Top200 {n} 条 · 0.95^i 加权 · 相对中心 {deltas}（百分点） · 偏向 {dominant}": "Top 200 scores · 0.95^i weighted · offset from center {deltas} (points) · {dominant}-leaning",
+    "三维分量数据不可用（缺少 pp 分量）。": "3-axis data unavailable (missing pp components).",
+    "按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），"
+    "以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。": "Official pp components (Aim / Speed / Reading) of the best score per map (Top 200), weighted by 0.95^i and normalised; the centre offset shows tendency, not a percentile.",
+    "Mods 分布": "Mods distribution",
+    "组合统计": "Mod combinations",
+    "单模组拆分": "Per-mod breakdown",
+    "按有效 Top 200 成绩计数，保留原始组合。": "Counted over valid Top 200 scores, raw combinations kept.",
+    "把每个成绩的 mods 拆开统计，例如 ALDA 记为 AL + DA；同一成绩可计入多个模组。": "Splits every score's mods (e.g. ALDA = AL + DA); one score can count in several mods.",
+    "Top 200 tags": "Top 200 tags",
+    "Top200 {total} 张图 · 有 related_tags {sample} 张；占比按有 tag 的谱面计算，空 tags 不参与。": "Top 200 maps · {sample} have related_tags; shares use tagged maps only (empty tags excluded).",
+    "月度 Top200 pp": "Monthly Top 200 pp",
+    "每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和。": "Each month: all scores up to month end, best per map, Top 200, 0.95^i weighted sum.",
+    "排名走势": "Rank history",
+    "来自 osu! 资料的 rank_history；越低越好。": "From osu! profile rank_history; lower is better.",
+    "来自 osu! 资料的 rank_history，按日期从旧到新排列；越低越好。": "From osu! profile rank_history, sorted oldest to newest by date; lower is better.",
+    "按有效 Top 200 成绩计数；CL 已忽略并合并（例如 HDCL → HD、仅 CL 归入 NM）。": "Counted over valid Top 200 scores; CL is ignored and merged (e.g. HDCL → HD, CL-only → NM).",
+    "把每个成绩的 mods 拆开统计，例如 ALDA 记为 AL + DA；同一成绩可计入多个模组；CL 不统计。": "Each score's mods are split (ALDA → AL + DA); one score can count for several mods; CL is not counted.",
+    "Top200 {total} 张图 · 含 related_tags {tagged} 张；占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。": "Top200 {total} maps · {tagged} with related_tags; share = maps with that tag / all Top200 maps (untagged maps count in the denominator).",
+    "星数分布": "Star rating distribution",
+    "PP 分布": "PP distribution",
+    "全部成绩": "All scores",
+    "Top 200 成绩": "Top 200 scores",
+    "每条成绩按其 mods 下的 SR 计入；纵轴为占比；橙色虚线为中位数，粉色圆点为峰值（标注横纵坐标）。": "Each score counted at its SR with mods; y = share; orange dashed = median, pink dot = peak (labelled).",
+    "每条成绩的总 pp；纵轴为占比；橙色虚线为中位数，粉色圆点为峰值（标注横纵坐标）。": "Each score's total pp; y = share; orange dashed = median, pink dot = peak (labelled).",
+    "Top 200 成绩": "Top 200 scores",
+    # table headers
+    "#": "#",
+    "谱面": "Beatmap",
+    "平台": "Platform",
+    "SR": "SR",
+    "Mods": "Mods",
+    "Acc": "Acc",
+    "总 pp": "Total pp",
+    "Aim pp": "Aim pp",
+    "Speed pp": "Speed pp",
+    "Reading pp": "Reading pp",
+    "Combo": "Combo",
+    "Miss": "Miss",
+    "日期": "Date",
+    "pp": "pp",
+    "权重": "Weight",
+    # filter card
+    "模组筛选结果": "Mod filter result",
+    "筛选后表现分": "Filtered PP total",
+    "加权和（每图最佳）": "Weighted sum (best per map)",
+    "{n} 条计入": "{n} counted",
+    "匹配成绩": "Matched scores",
+    "共 {n} 条": "{n} total",
+    "唯一谱面": "Unique maps",
+    "去重后": "after dedupe",
+    "全部平台": "all platforms",
+    "全部计分": "all scored plays",
+    "包含 {mods}": "include {mods}",
+    "不包含 {mods}": "exclude {mods}",
+    "同时满足「{rules}」": "matching {rules}",
+    "仅统计{target}的成绩，平台：{platform}{scope}；"
+    "每图最佳成绩参与 0.95^i 加权，bonus 按命中唯一谱面数计算（416.6667 × (1 − 0.995^N)）。": "Counting only scores {target}; platform: {platform}{scope}. Best score per map participates in the 0.95^i weighting; bonus uses the matched unique-map count (416.6667 × (1 − 0.995^N)).",
+    "（旧缓存只有 Top100；点刷新可采集 best 200）": " (older cache has only Top 100; click refresh to fetch best 200)",
+    "（已采集官方 best 200，共 {n} 条；不含最近游玩）": " (official best 200 fetched, {n} scores; recent plays excluded)",
+    "含": "Include",
+    "不含": "Exclude",
+    "全部成绩": "All scores",
+    # reconcile / warnings / footnote
+    "API 对账": "API reconciliation",
+    "对账成绩": "Reconciled scores",
+    "API 成绩": "API scores",
+    "≤ 0.1 pp": "≤ 0.1 pp",
+    "matched": "matched",
+    "中位 |Δ|": "Median |Δ|",
+    "最大 |Δ|": "Max |Δ|",
+    "数据说明 / 警告": "Notes / warnings",
+    "生成于 {generated} · 算法 epoch {epoch} · 引擎 {engine} · 有效成绩 {scores} 条 · 属性覆盖 {coverage}%": "Generated {generated} · algorithm epoch {epoch} · engine {engine} · {scores} valid scores · attributes {coverage}%",
+    # mod dialog
+    "每个模组有两个框：✓ 只统计包含该模组、× 只统计不包含该模组；两个都不选表示可以包含也可以不包含。"
+    "例如 ✓HR + ×DT：统计所有含 HR、不含 DT/NC 的成绩（HRHD、HRFL 等都算）。"
+    "全部不选 = 全部成绩。DT 与 NC 合并在 DT(NC)；CL 是单独的模组。": "Each mod has two boxes: ✓ include only scores with that mod, × exclude scores with it; choosing neither means either is fine. Example ✓HR + ×DT: scores with HR and without DT/NC (HRHD, HRFL, …). Nothing selected = all scores. DT and NC share the DT(NC) bucket; CL is a separate mod.",
+    "共 {n} 个模组可选：✓ 表示只统计包含、× 表示只统计不包含，两个都不选表示都可以；全部不选 = 全部成绩。": "{n} mods available: ✓ counts scores containing it, × counts scores without it, neither means both allowed; nothing selected = all scores.",
+    "只统计包含 {mod} 的成绩": "Only scores containing {mod}",
+    "只统计不包含 {mod} 的成绩": "Only scores without {mod}",
+    "只统计所选平台的成绩（stable / lazer 按成绩来源区分）。": "Only scores from the selected platform (stable / lazer by score origin).",
+    # setup dialog
+    "首次使用引导": "First-run setup",
+    "osu-insight 可以只分析本地成绩；要搜索任意玩家（API 模式），需要绑定 osu! API 应用。"
+    "API 绑定信息只保存在本机。": "osu-insight can analyze local scores only; searching any player (API mode) needs an osu! API application. Credentials stay on this machine.",
+    "① 绑定 osu! API（可选，推荐）": "① Bind osu! API (optional, recommended)",
+    "② 本地成绩（可选）": "② Local scores (optional)",
+    "osu! API": "osu! API",
+    "lazer Realm": "lazer Realm",
+    "stable scores.db": "stable scores.db",
+    "官方 pp 引擎": "Official pp engine",
+    "已绑定 — 可以搜索任意玩家": "Bound — you can search any player",
+    "未绑定 — 只能分析本地成绩": "Not bound — local scores only",
+    "已找到": "Found",
+    "未找到": "Not found",
+    "未找到（{path}）": "Not found ({path})",
+    "，Songs 目录存在": ", Songs folder exists",
+    "OK": "OK",
+    "未就绪": "Not ready",
+    "就绪": "Ready",
+    "不可用": "Unavailable",
+    "版本 {version} · 数据目录 {home}{desktop} · 配置文件 {settings}": "Version {version} · data folder {home}{desktop} · settings {settings}",
+    " · 桌面版": " · desktop build",
+    "Client ID": "Client ID",
+    "Client Secret": "Client Secret",
+    "例如 12345": "e.g. 12345",
+    "粘贴 Client Secret": "Paste Client Secret",
+    "保存并测试": "Save & test",
+    "验证中…": "Verifying…",
+    "稍后设置": "Set up later",
+    "请填写 Client ID 和 Client Secret": "Please fill in Client ID and Client Secret.",
+    "正在向 osu! API 验证凭据…": "Verifying credentials with the osu! API…",
+    "✓ API 绑定成功，现在可以搜索任意玩家了。": "✓ API bound. You can now search any player.",
+    "绑定失败：{error}": "Binding failed: {error}",
+    "无法保存设置：{exc}": "Could not save settings: {exc}",
+    "首次分析本地成绩时会读取上面的 lazer Realm / stable scores.db；缺失的谱面会自动下载并缓存（需要联网）。"
+    "使用 stable 成绩时请先打开过 osu!stable 并登录。": "The first local analysis reads the lazer Realm / stable scores.db shown above; missing beatmaps are downloaded and cached automatically (needs internet). Log in to osu!stable at least once to use stable scores.",
+    "1. 登录 osu! 官网，打开 <a href='https://osu.ppy.sh/home/account/edit#new-oauth-application' "
+    "style='color:{pink}'>账号设置 → OAuth 应用 → New OAuth Application</a>。<br>"
+    "2. 名称任意（如 osu-insight），回调地址可填 "
+    "<code style='color:{text}'>http://127.0.0.1:8000/callback</code>，不需要额外权限。<br>"
+    "3. 创建后复制 <b>Client ID</b> 与 <b>Client Secret</b> 填入下面，点「保存并测试」。": "1. Sign in to osu.ppy.sh and open <a href='https://osu.ppy.sh/home/account/edit#new-oauth-application' style='color:{pink}'>Account settings → OAuth applications → New OAuth Application</a>.<br>2. Name it anything (e.g. osu-insight); callback can be <code style='color:{text}'>http://127.0.0.1:8000/callback</code>; no extra permissions are required.<br>3. Copy the <b>Client ID</b> and <b>Client Secret</b> into the fields below and click Save &amp; test.",
+    # dynamic/backend messages (exact)
+    "未配置 osu! API 凭据：点右上角「设置」绑定 API，或先分析本地成绩。": "osu! API credentials are not configured: use Settings at the top right, or analyze local scores first.",
+    "未配置 osu! API 凭据。请先点右上角「设置」绑定 API，或分析本地成绩。": "osu! API credentials are not configured. Use Settings at the top right to bind the API, or analyze local scores first.",
+    "任务不存在": "Job not found",
+    "任务失败": "Job failed",
+    "没有找到本地 lazer 玩家：请确认已登录过 osu!lazer。": "No local lazer players found — make sure you have logged in to osu!lazer.",
+    "正在分析玩家…": "Analyzing player…",
+    "正在合并本地成绩…": "Merging local scores…",
+    "正在扫描本地成绩（lazer + stable）…": "Scanning local scores (lazer + stable)…",
+    "正在重算本地成绩…": "Recomputing local scores…",
+    "读取 Realm": "Reading lazer Realm",
+    "官方引擎重算（可能需要 1-2 分钟）": "Official engine recompute (may take 1–2 minutes)",
+    "计算官方 pp 分量（首次可能下载谱面）": "Computing official pp components (maps may download on first run)",
+    "官方 pp 分量完成": "Official pp components done",
+    "读取玩家资料": "Fetching player profile",
+    "读取成绩（best 最多 200，不含 recent）": "Fetching best 200 scores (recent excluded)",
+    "读取难度属性（按 谱面 × mods 缓存）": "Fetching difficulty attributes (cached per map × mods)",
+    "写入数据库": "Saving to database",
+    "无法解析玩家 id": "Could not resolve player id",
+    "该玩家没有可用的 best 成绩（可能未上传成绩或处于 restricted 状态）。": "This player has no usable best scores (none uploaded or account restricted).",
+    "API 绑定成功": "API bound",
+    "还没有分析结果，请先调用 analyze": "No analysis yet — run an analysis first.",
+    "mode 必须是 official 或 all": "mode must be official or all",
+    "player 必须是数字 user id": "player must be a numeric user id",
+    "还没有本地分析结果。先运行：python scripts/import_all_players.py": "No local analysis yet. Run: python scripts/import_all_players.py",
+    "还没有本地玩家信息": "No local player info yet.",
+    "还没有对账报告。先运行：python scripts/reconcile_api.py --player <name>": "No reconciliation report yet. Run: python scripts/reconcile_api.py --player <name>",
+    "官方引擎不可用，API 三维技能模型不可用。": "Official engine unavailable; API skill model disabled.",
+    "没有可解析的谱面，API 三维技能模型不可用。": "No beatmaps could be parsed; API skill model disabled.",
+    "官方 pp 分量计算没有输出 JSON。": "Official pp components produced no JSON.",
+    "当前是演示数据：真实 .osu 谱面 + 合成成绩 + rosu-pp，不代表任何真实玩家。": "Demo data: real .osu maps + synthetic scores + rosu-pp; not a real player.",
+    "AI 瞄准": "Aim",
+    " 名": " places",
+    "API 已配置": "API configured",
+    "API 未配置": "API not configured",
+    "加载中…": "Loading…",
+    "全球 #{rank}": "Global #{rank}",
+    "算法 {epoch} · 限流 {rate}/min · {state}": "Algorithm {epoch} · rate limit {rate}/min · {state}",
+    "bonus {bonus}（N≈{n}，按官方总分反推）": "bonus {bonus} (N≈{n}, derived from official pp)",
+    "bonus {bonus}（按官方总分反推）": "bonus {bonus} (derived from official pp)",
+    "lazer {lazer} + stable {stable} · 计分 {scored} · {not_counted} 不计 · {mode} · {engine}": "lazer {lazer} + stable {stable} · {scored} scored · {not_counted} not counted · {mode} · {engine}",
+    "仅 lazer（{n}）": "lazer only ({n})",
+    "仅 stable（{n}）": "stable only ({n})",
+    "全部（{n}）": "All ({n})",
+    "{a}–{b}{unit} · {share}%（{n} 条）": "{a}–{b}{unit} · {share}% ({n} scores)",
+    "{user} · {count} 条 API 成绩 · {generated} · 引擎 pp 已叠加到 Top Plays": "{user} · {count} API scores · {generated} · engine pp overlaid on Top Plays",
+    "osu-insight 出错": "osu-insight error",
+    "osu-insight 启动失败": "osu-insight failed to start",
+    "\n\n详情见 logs/app.log": "\n\nSee logs/app.log for details.",
+    "\n\n详情见数据目录下的 logs/app.log。": "\n\nSee logs/app.log in the data folder for details.",
+    "对账偏差 Δ{delta}%": "Reconcile Δ{delta}%",
+    "每图最佳成绩按 0.95^i 加权平均（与官方总准确率同口径）": "Best score per map, 0.95^i weighted mean (same as official overall accuracy)",
+    "资料页 hit_accuracy（官方口径）": "Profile hit_accuracy (official)",
+    "重新计算各项数据": "Recompute everything",
+    "career.pp 是这些本地成绩按官网规则重算的结果，不是账号官方总分。": "career.pp is recomputed from these local scores with the official rules; it is not the account's official total pp.",
+    "stable 读取失败：": "stable read failed: ",
+    "stable 有 ": "stable has ",
+    " 条成绩找不到本地谱面文件（osu!.db / Songs），已跳过。": " score(s) whose beatmap files could not be found (osu!.db / Songs) were skipped.",
+    " · 各项 pp 按占比分摊到总 pp（含 accuracy 与 bonus）": " · axis pp apportioned to the total pp (accuracy and bonus included)",
+    "中位数 {value}{unit}": "median {value}{unit}",
+    "峰值 {value}{unit} · {share}%": "peak {value}{unit} · {share}%",
+    "按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。各项 pp 按占比分摊到表现分（含 accuracy 与 bonus）。": "Official pp components (Aim / Speed / Reading) of the best score per map (Top 200), weighted by 0.95^i and normalised; the centre offset shows tendency, not a percentile. Axis pp are apportioned to the total pp (accuracy and bonus included).",
+    "每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和，并加上 bonus pp（416.6667 × (1 − 0.995^N)，N = 当月去重谱面数，最多 1000）。": "Each month: all scores up to month end, best per map, Top 200, 0.95^i weighted sum, plus bonus pp (416.6667 × (1 − 0.995^N), N = de-duplicated maps that month, capped at 1000).",
+    "每条成绩按其 mods 下的 SR 计入；纵轴为占比；橙色虚线（旁标数值）为中位数，粉色圆点为峰值（标注横纵坐标）。": "Each score counted at its SR with mods; y = share; orange dashed line (with value) = median, pink dot = peak (labelled).",
+    "每条成绩的总 pp；纵轴为占比；橙色虚线（旁标数值）为中位数，粉色圆点为峰值（标注横纵坐标）。": "Each score's total pp; y = share; orange dashed line (with value) = median, pink dot = peak (labelled).",
+    " · AIM / SPEED / READING 为纯三轴分量；ACC PP 与 BONUS 单列，不计入三元图": " · AIM / SPEED / READING are the pure three component pp values; ACC PP and BONUS are listed separately and not part of the radar",
+    "IF FC 总 pp": "IF FC total pp",
+    "按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。三元图仅含 AIM / SPEED / READING 三项；ACC PP 与 BONUS 单列显示。": "Official pp components (Aim / Speed / Reading) of the best score per map (Top 200), weighted by 0.95^i and normalised; the centre offset shows tendency, not a percentile. The radar only contains AIM / SPEED / READING; ACC PP and BONUS are listed separately.",
+    " · 官方总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus，单项相加不等于总 pp": " · official total pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus; the individual items do not add up to the total pp",
+    "总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12（官方公式，所以四项相加不等于总 pp）；IF FC = 保持当前 accuracy、miss=0、满连击重算。": "Total pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 (official formula, so the four components do not add up to the total); IF FC = recomputed with the same accuracy, miss=0 and full combo.",
+}
+
+# Regex patterns for backend messages containing numbers / variable parts.
+EN_PATTERNS: list[tuple[str, str]] = [
+    (
+        r"^重算失败，正在重试（(?P<a>\d+)/(?P<b>\d+)）$",
+        "Recompute failed, retrying ({a}/{b})",
+    ),
+    (r"^(\d+) 张谱面无法获取，对应成绩没有 pp 分量。$", "{n} beatmap(s) could not be fetched; those scores have no pp components."),
+    (r"^(\d+) 条成绩无法计算官方 pp 分量。$", "{n} score(s) could not be computed by the official engine."),
+    (r"^官方 pp 分量计算失败：(?P<detail>.*)$", "Official pp component computation failed: {detail}"),
+    (r"^解析 (\d+) 张谱面（缺失并发下载）$", "Resolving {n} beatmaps (downloading missing ones)"),
+    (r"^计算官方 pp 分量 (\d+) 条$", "Computing official pp components for {n} scores"),
+    (r"^读取 (\d+) 张谱面$", "Fetching {n} beatmaps"),
+    (r"^难度属性 (\d+)/(\d+)$", "Difficulty attributes {a}/{b}"),
+    (r"^(\d+) 条成绩缺少难度属性，技能图的可信度下降。$", "{n} score(s) are missing difficulty attributes; the skill chart is less reliable."),
+    (
+        r"^表现分估算（加权和 \+ bonus）与官方 pp 相差 (?P<delta>[+-]?[\d.]+)%，可能是 best 列表不完整，或成绩口径（lazer/legacy）不同。$",
+        "Estimated PP total (weighted sum + bonus) differs from official pp by {delta}% — the best list may be incomplete or score origin (lazer/legacy) differs.",
+    ),
+    (r"^有效成绩只有 (\d+) 条，画像仅作方向参考。$", "Only {n} valid scores — the profile is only a rough direction."),
+    (r"^当前是演示数据：.*$", "Demo data: not a real player."),
+    (r"^没有 player (?P<p>\S+) 的 (?P<m>official|all) 分析；先运行 scripts/import_all_players\.py$", "No {m} analysis for player {p}; run scripts/import_all_players.py first."),
+    (r"^验证失败（HTTP (?P<code>\d+)）：(?P<detail>.*)$", "Verification failed (HTTP {code}): {detail}"),
+    (r"^无法连接 osu! API：(?P<detail>.*)$", "Cannot reach the osu! API: {detail}"),
+    (r"^对账偏差 Δ(?P<delta>[+-]?[\d.]+)%$", "Reconcile Δ{delta}%"),
+    (r"^局部成绩重新计算：.*$", "Local recompute"),
+    ('^官方引擎：(?P<engine>.+)。$', 'Official engine: {engine}.'),
+    ('^本地成绩：lazer (?P<lazer>\\d+) 条 \\+ stable (?P<stable>\\d+) 条（合并后参与计算 (?P<used>\\d+) 条）。$', 'Local scores: lazer {lazer} + stable {stable} ({used} used after merge).'),
+    ('^按官网口径排除了 (?P<n>\\d+) 条不可计 pp 的成绩。$', '{n} score(s) not eligible for pp were excluded per the official rules.'),
+    ('^stable 有 (?P<n>\\d+) 条成绩找不到本地谱面文件（osu!\\.db / Songs），已跳过。$', '{n} stable score(s) have no local beatmap file (osu!.db / Songs) and were skipped.'),
+    ('^stable 读取失败：(?P<detail>.*)$', 'Failed to read stable: {detail}'),
+    ('^当前为“包含全部成绩”模式：(?P<n>\\d+) 条官网不计 pp 的成绩也纳入了表现分统计，结果仅作本地参考。$', '"All scores" mode: {n} scores that are not pp-eligible are included in the PP total; local reference only.'),
+]
+_COMPILED_EN = [(re.compile(pattern), template) for pattern, template in EN_PATTERNS]
+
+
+def current_language() -> str:
+    return _current
+
+
+def language_name(code: str | None = None) -> str:
+    wanted = code or _current
+    for item_code, item_name in LANGUAGES:
+        if item_code == wanted:
+            return item_name
+    return _current
+
+
+def set_language(code: str) -> str:
+    global _current
+    if code in _LANGUAGE_CODES:
+        _current = code
+    elif code in {"zh-tw", "zh_TW", "zh-Hant"}:
+        _current = "zh_TW"
+    elif code in {"en-US", "en_US"}:
+        _current = "en"
+    return _current
+
+
+def _tw_fallback(text: str) -> str:
+    out = text
+    for simplified, traditional in _TW_PHRASES.items():
+        out = out.replace(simplified, traditional)
+    if not _TW_CHAR_MAP:
+        return out
+    return "".join(_TW_CHAR_MAP.get(ch, ch) for ch in out)
+
+
+def _format(template: str, kwargs: dict[str, Any]) -> str:
+    if not kwargs:
+        return template
+    try:
+        return template.format(**kwargs)
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
+def t(source: str, **kwargs: Any) -> str:
+    """Translate a UI source string (keys are Simplified Chinese)."""
+    if not isinstance(source, str):
+        return source
+    template = source
+    if _current == "en":
+        template = EN.get(source, source)
+    elif _current == "zh_TW":
+        template = _tw_fallback(source)
+    return _format(template, kwargs)
+
+
+def t_dynamic(value: Any, **kwargs: Any) -> str:
+    """Translate backend-generated text (messages, warnings, errors)."""
+    if value is None:
+        return ""
+    source = str(value)
+    out = source
+    if _current == "en":
+        if source in EN:
+            out = EN[source]
+        else:
+            for pattern, template in _COMPILED_EN:
+                match = pattern.match(source)
+                if match:
+                    out = _format(template, match.groupdict())
+                    break
+    elif _current == "zh_TW":
+        out = _tw_fallback(source)
+    return _format(out, kwargs)

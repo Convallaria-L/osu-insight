@@ -1,0 +1,345 @@
+{
+  "user": {
+    "id": 0,
+    "username": "fixture"
+  },
+  "scores": [
+    {
+      "classic_total_score": 7996861,
+      "preserve": true,
+      "processed": true,
+      "ranked": true,
+      "maximum_statistics": {
+        "great": 488,
+        "ignore_hit": 294,
+        "large_tick_hit": 125,
+        "slider_tail_hit": 294
+      },
+      "mods": [
+        {
+          "acronym": "HR"
+        }
+      ],
+      "statistics": {
+        "ok": 21,
+        "meh": 1,
+        "great": 466,
+        "ignore_hit": 294,
+        "large_tick_hit": 125,
+        "slider_tail_hit": 294
+      },
+      "total_score_without_mods": 933839,
+      "beatmap_id": 5751625,
+      "best_id": null,
+      "id": 7872075703,
+      "rank": "S",
+      "type": "solo_score",
+      "user_id": 38970666,
+      "accuracy": 0.977091,
+      "build_id": 8967,
+      "ended_at": "2026-11-11T12:04:08Z",
+      "has_replay": false,
+      "is_perfect_combo": true,
+      "legacy_perfect": true,
+      "legacy_score_id": null,
+      "legacy_total_score": 0,
+      "max_combo": 907,
+      "passed": true,
+      "pp": 99.79,
+      "ruleset_id": 0,
+      "started_at": "2026-11-11T12:01:45Z",
+      "total_score": 1017885,
+      "replay": false,
+      "current_user_attributes": {
+        "pin": null
+      },
+      "beatmap": {
+        "beatmapset_id": 2520986,
+        "difficulty_rating": 3.74296,
+        "id": 5751625,
+        "lazer_only": false,
+        "mode": "osu",
+        "status": "ranked",
+        "total_length": 139,
+        "user_id": 1945351,
+        "version": "Reol's Hard",
+        "accuracy": 6,
+        "ar": 7.5,
+        "bpm": 180,
+        "convert": false,
+        "count_circles": 194,
+        "count_sliders": 294,
+        "count_spinners": 0,
+        "cs": 4,
+        "deleted_at": null,
+        "drain": 3,
+        "hit_length": 134,
+        "is_scoreable": true,
+        "last_updated": "2026-09-13T11:20:19Z",
+        "mode_int": 0,
+        "passcount": 6145,
+        "playcount": 17785,
+        "ranked": 1,
+        "url": "https://osu.ppy.sh/beatmaps/5751625",
+        "checksum": "c7941bcc71d141dc2994bc9b6811edcf",
+        "max_combo": 907,
+        "owners": [
+          {
+            "id": 1945351,
+            "username": "Reol"
+          }
+        ],
+        "user": {
+          "avatar_url": "https://a.ppy.sh/1945351?1768926930.png",
+          "country_code": "KR",
+          "default_group": "default",
+          "id": 1945351,
+          "is_active": true,
+          "is_bot": false,
+          "is_deleted": false,
+          "is_online": false,
+          "is_supporter": false,
+          "last_visit": null,
+          "pm_friends_only": false,
+          "profile_colour": null,
+          "profile_hue": null,
+          "username": "Reol"
+        }
+      },
+      "beatmapset": {
+        "anime_cover": false,
+        "artist": "Memme",
+        "artist_unicode": "Memme",
+        "covers": {
+          "cover": "https://assets.ppy.sh/beatmaps/2520986/covers/cover.jpg?1789298433",
+          "cover@2x": "https://assets.ppy.sh/beatmaps/2520986/covers/cover@2x.jpg?1789298433",
+          "card": "https://assets.ppy.sh/beatmaps/2520986/covers/card.jpg?1789298433",
+          "card@2x": "https://assets.ppy.sh/beatmaps/2520986/covers/card@2x.jpg?1789298433",
+          "list": "https://assets.ppy.sh/beatmaps/2520986/covers/list.jpg?1789298433",
+          "list@2x": "https://assets.ppy.sh/beatmaps/2520986/covers/list@2x.jpg?1789298433",
+          "slimcover": "https://assets.ppy.sh/beatmaps/2520986/covers/slimcover.jpg?1789298433",
+          "slimcover@2x": "https://assets.ppy.sh/beatmaps/2520986/covers/slimcover@2x.jpg?1789298433"
+        },
+        "creator": "Luscent",
+        "favourite_count": 126,
+        "genre_id": 2,
+        "hype": null,
+        "id": 2520986,
+        "language_id": 5,
+        "nsfw": false,
+        "offset": 0,
+        "play_count": 64029,
+        "preview_url": "https://b.ppy.sh/preview/2520986.mp3",
+        "source": "O2Jam Analog",
+        "spotlight": false,
+        "status": "ranked",
+        "title": "BSPower Explosion",
+        "title_unicode": "BSPower Explosion",
+        "track_id": null,
+        "user_id": 2688581,
+        "video": false
+      },
+      "rank_global": 283,
+      "room_summary": null,
+      "user": {
+        "avatar_url": "https://a.ppy.sh/38970666?1789624741.jpeg",
+        "country_code": "CN",
+        "default_group": "default",
+        "id": 38970666,
+        "is_active": true,
+        "is_bot": false,
+        "is_deleted": false,
+        "is_online": true,
+        "is_supporter": false,
+        "last_visit": "2026-11-14T13:16:00Z",
+        "pm_friends_only": false,
+        "profile_colour": null,
+        "profile_hue": null,
+        "username": "Uzsoft",
+        "country": {
+          "code": "CN",
+          "name": "China"
+        },
+        "cover": {
+          "custom_url": null,
+          "url": "https://assets.ppy.sh/user-cover-presets/46/1e092a7ce021c7d19c78f1677b89d4a9f78a1f999f29c31238296012daf9ec9b.jpeg",
+          "id": "46"
+        },
+        "groups": [],
+        "team": null
+      },
+      "replay_views": 0
+    },
+    {
+      "classic_total_score": 13331585,
+      "preserve": true,
+      "processed": true,
+      "ranked": true,
+      "maximum_statistics": {
+        "great": 622,
+        "ignore_hit": 353,
+        "large_tick_hit": 38,
+        "slider_tail_hit": 353
+      },
+      "mods": [
+        {
+          "acronym": "HR"
+        },
+        {
+          "acronym": "HD"
+        },
+        {
+          "acronym": "AL"
+        }
+      ],
+      "statistics": {
+        "ok": 31,
+        "great": 591,
+        "ignore_hit": 353,
+        "large_tick_hit": 38,
+        "slider_tail_hit": 353
+      },
+      "total_score_without_mods": 925956,
+      "beatmap_id": 5655862,
+      "best_id": null,
+      "id": 7507601719,
+      "rank": "SH",
+      "type": "solo_score",
+      "user_id": 38970666,
+      "accuracy": 0.974241,
+      "build_id": 8873,
+      "ended_at": "2026-09-18T07:49:58Z",
+      "has_replay": false,
+      "is_perfect_combo": true,
+      "legacy_perfect": true,
+      "legacy_score_id": null,
+      "legacy_total_score": 0,
+      "max_combo": 1013,
+      "passed": true,
+      "pp": 116.065,
+      "ruleset_id": 0,
+      "started_at": "2026-09-18T07:46:20Z",
+      "total_score": 1049664,
+      "replay": false,
+      "current_user_attributes": {
+        "pin": null
+      },
+      "beatmap": {
+        "beatmapset_id": 2510520,
+        "difficulty_rating": 3.84283,
+        "id": 5655862,
+        "lazer_only": false,
+        "mode": "osu",
+        "status": "ranked",
+        "total_length": 213,
+        "user_id": 19322780,
+        "version": "Take's Hard",
+        "accuracy": 6,
+        "ar": 8,
+        "bpm": 185,
+        "convert": false,
+        "count_circles": 269,
+        "count_sliders": 353,
+        "count_spinners": 0,
+        "cs": 3.5,
+        "deleted_at": null,
+        "drain": 4,
+        "hit_length": 208,
+        "is_scoreable": true,
+        "last_updated": "2026-06-30T04:42:27Z",
+        "mode_int": 0,
+        "passcount": 3679,
+        "playcount": 9442,
+        "ranked": 1,
+        "url": "https://osu.ppy.sh/beatmaps/5655862",
+        "checksum": "cbfa582130a61039ea1e04c924a78387",
+        "max_combo": 1013,
+        "owners": [
+          {
+            "id": 19322780,
+            "username": "Take"
+          }
+        ],
+        "user": {
+          "avatar_url": "https://a.ppy.sh/19322780?1759435046.gif",
+          "country_code": "TR",
+          "default_group": "default",
+          "id": 19322780,
+          "is_active": true,
+          "is_bot": false,
+          "is_deleted": false,
+          "is_online": false,
+          "is_supporter": true,
+          "last_visit": "2026-11-07T11:23:12Z",
+          "pm_friends_only": false,
+          "profile_colour": null,
+          "profile_hue": 41,
+          "username": "Take"
+        }
+      },
+      "beatmapset": {
+        "anime_cover": false,
+        "artist": "*namirin feat. Mitsukiyo",
+        "artist_unicode": "＊なみりん feat. ミツキヨ",
+        "covers": {
+          "cover": "https://assets.ppy.sh/beatmaps/2510520/covers/cover.jpg?1782794564",
+          "cover@2x": "https://assets.ppy.sh/beatmaps/2510520/covers/cover@2x.jpg?1782794564",
+          "card": "https://assets.ppy.sh/beatmaps/2510520/covers/card.jpg?1782794564",
+          "card@2x": "https://assets.ppy.sh/beatmaps/2510520/covers/card@2x.jpg?1782794564",
+          "list": "https://assets.ppy.sh/beatmaps/2510520/covers/list.jpg?1782794564",
+          "list@2x": "https://assets.ppy.sh/beatmaps/2510520/covers/list@2x.jpg?1782794564",
+          "slimcover": "https://assets.ppy.sh/beatmaps/2510520/covers/slimcover.jpg?1782794564",
+          "slimcover@2x": "https://assets.ppy.sh/beatmaps/2510520/covers/slimcover@2x.jpg?1782794564"
+        },
+        "creator": "Kyutei",
+        "favourite_count": 153,
+        "genre_id": 5,
+        "hype": null,
+        "id": 2510520,
+        "language_id": 3,
+        "nsfw": false,
+        "offset": 0,
+        "play_count": 43813,
+        "preview_url": "https://b.ppy.sh/preview/2510520.mp3",
+        "source": "",
+        "spotlight": false,
+        "status": "ranked",
+        "title": "Koishiteiku Planet",
+        "title_unicode": "コイシテイク・プラネット",
+        "track_id": 12213,
+        "user_id": 13421842,
+        "video": false
+      },
+      "rank_global": 57,
+      "room_summary": null,
+      "user": {
+        "avatar_url": "https://a.ppy.sh/38970666?1789624741.jpeg",
+        "country_code": "CN",
+        "default_group": "default",
+        "id": 38970666,
+        "is_active": true,
+        "is_bot": false,
+        "is_deleted": false,
+        "is_online": true,
+        "is_supporter": false,
+        "last_visit": "2026-11-14T13:16:00Z",
+        "pm_friends_only": false,
+        "profile_colour": null,
+        "profile_hue": null,
+        "username": "Uzsoft",
+        "country": {
+          "code": "CN",
+          "name": "China"
+        },
+        "cover": {
+          "custom_url": null,
+          "url": "https://assets.ppy.sh/user-cover-presets/46/1e092a7ce021c7d19c78f1677b89d4a9f78a1f999f29c31238296012daf9ec9b.jpeg",
+          "id": "46"
+        },
+        "groups": [],
+        "team": null
+      },
+      "replay_views": 0
+    }
+  ]
+}
