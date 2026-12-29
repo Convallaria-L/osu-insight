@@ -18,7 +18,7 @@ from app.analysis.pp_components import enrich_bundle_pp_components
 from app.bridge import bridge_available
 from app.config import ROOT, Settings
 from app.db import Database
-from app.demo import load_demo_bundle
+from app.demo import DEMO_ENGINE, load_demo_bundle
 from app.ingest import Bundle, fetch_bundle, fetch_missing_attributes, fetch_tags
 from app.live import LiveProfile
 from app.local_progress import run_import
@@ -154,7 +154,7 @@ async def analyze_process(
     try:
         if demo:
             bundle = load_demo_bundle()
-            engine_version = "demo-rosu-pp-py@4.0.2"
+            engine_version = DEMO_ENGINE
         else:
             engine_version = f"api-{settings.algorithm_epoch}"
             client = OsuClient(settings)

@@ -498,7 +498,7 @@ def test_comparison_is_default_and_keeps_the_players_summary(window, analysis, t
     ring = window.skill_summary.findChild(SkillRing)
     assert ring.isVisible()
     panel.units["shares"].click()
-    assert panel.prefs["result"]["shares"][0]["base"] == 39.17
+    assert panel.prefs["result"]["shares"][0]["base"] == 61.90
     panel.members.click()
     assert panel.listing.isVisible() and "Sample_100" in panel.listing.toPlainText()
     panel.listing.anchorClicked.emit(QUrl("peer:100"))
@@ -538,23 +538,24 @@ def test_comparison_is_default_and_keeps_the_players_summary(window, analysis, t
     assert window.top_table.item(row, 0).position == pick.play["position"]
 
 
+class DelayedComparisons:
+    def __init__(self):
+        self.pending = []
+        self.cancelled = []
+
+    def start(self, req):
+        self.pending.append(req)
+        return {"id": str(len(self.pending))}
+
+    def read(self, key):
+        return {"status": "running", "stage": "profile"}
+
+    def cancel(self, key):
+        self.cancelled.append(key)
+
+
 def test_named_comparison_discards_late_results(window, analysis):
-    class Delayed:
-        def __init__(self):
-            self.pending = []
-            self.cancelled = []
-
-        def start(self, req):
-            self.pending.append(req)
-            return {"id": str(len(self.pending))}
-
-        def read(self, key):
-            return {"status": "running", "stage": "profile"}
-
-        def cancel(self, key):
-            self.cancelled.append(key)
-
-    api = window.api.comparisons = Delayed()
+    api = window.api.comparisons = DelayedComparisons()
     window.api.reconcile = lambda player: None
     payload = deepcopy(analysis)
     payload["meta"].update(demo=False, source="api")
@@ -622,6 +623,7 @@ def test_loading_profile_keyboard_progress_and_completion(window, analysis, qt):
     assert win.live.table.rowCount() == 4
     assert win.live.table.item(3, 0).text() == win.live.table.item(3, 4).text() == "—"
     assert win.live.table.horizontalScrollBar().maximum() == 0
+    assert "IF FC" in win.live.table.item(0, 4).toolTip()
     assert win.live.table.item(0, 2).toolTip() and "(" in win.live.table.item(0, 2).toolTip()
     QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
     assert win.live.search.hasFocus()
@@ -694,3 +696,157 @@ def test_language_picker_preserves_fields_and_translates_terms(window):
             assert i18n.t_dynamic("2/4 · 准备谱面 11/20") == "2/4 · Preparing beatmaps 11/20"
     assert "unsaved" not in config.SETTINGS_FILE.read_text(encoding="utf8")
     dialog.reject()
+
+
+def flush_replaced_widgets():
+    # Force deletion of the old central widget, as in a real menu round trip.
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QTest.qWait(25)
+
+
+def choose_language(win, code):
+    index = next(i for i, (key, _) in enumerate(i18n.LANGUAGES) if key == code)
+    win.language_button.menu().actions()[index].trigger()
+    flush_replaced_widgets()
+    assert win.api.settings.language == code
+    assert i18n.current_language() == i18n.resolve_language(code)
+
+
+def test_hidden_dashboard_repeated_language_switch_and_resume(window):
+    """A previous result can outlive several complete rebuilds of the window."""
+    from shiboken6 import isValid
+
+    win = window
+    api = win.api.comparisons = DelayedComparisons()
+    show_demo(win)
+    old = win.comparison
+    win._jump("top")
+    win.map_search.setText("quaver")
+    win._on_top_header_click(3)
+    win._show_home()
+    win.user_input.setText("draft")
+    for code in ("en", "zh_TW", "system", "zh_CN"):
+        choose_language(win, code)
+        assert win.stack.currentWidget() is win.home_page
+        assert win.user_input.text() == "draft"
+        assert not isValid(old)
+        assert win.comparison is None
+        assert not api.cancelled and len(api.pending) == 1
+    win.activity_buttons["previous"].click()
+    flush_replaced_widgets()
+    assert win.stack.currentWidget() is win.dashboard_page
+    assert win.map_search.text() == "quaver" and win.map_count.text() == "4 / 32"
+    assert win._sort_key == "sr" and win.nav_buttons["top"].isChecked()
+    assert win.comparison.prefs["job"] == "1" and win.comparison.timer.isActive()
+    assert not api.cancelled and len(api.pending) == 1
+    choose_language(win, "en")
+    assert win.comparison.timer.isActive() and win.map_search.text() == "quaver"
+    win._show_home()
+    choose_language(win, "zh_CN")
+    win.close()
+    assert api.cancelled == ["1"]
+
+
+def test_settings_language_switch_with_previous_result_and_running_job(window, analysis):
+    win = window
+    api = win.api.comparisons = DelayedComparisons()
+    show_demo(win)
+    win._show_home()
+    win.api.api_configured = True
+    submit(win, "Next")
+    win.api.jobs["2"]["preview"] = {
+        "user": {"id": 123, "username": "Next"}, "revision": 1,
+        "top_plays": analysis["top_plays"][:4],
+    }
+    win._poll_job()
+    win.live.search.setText("quaver")
+
+    def switch():
+        dialog = QApplication.activeModalWidget()
+        dialog.language.setCurrentIndex(dialog.language.findData("en"))
+        dialog.reject()
+
+    QTimer.singleShot(0, win, switch)
+    win.settings_button.click()
+    wait_until(lambda: win.comparison is None)
+    flush_replaced_widgets()
+    assert win._poll_timer.isActive() and win.live.search.text() == "quaver"
+    assert win.live.isVisible() and i18n.current_language() == "en"
+    assert not api.cancelled
+    choose_language(win, "zh_TW")
+    win.api.jobs["2"] = {"status": "done"}
+    win._poll_job()
+    flush_replaced_widgets()
+    assert win.stack.currentWidget() is win.dashboard_page
+    assert win.map_search.text() == "quaver" and win.current_user == "Next"
+    assert api.cancelled == ["1"] and len(api.pending) == 2
+    assert win.comparison.timer.isActive()
+    win._show_error("失败", details="offline")
+    choose_language(win, "zh_CN")
+    win.previous_button.click()
+    flush_replaced_widgets()
+    assert win.stack.currentWidget() is win.dashboard_page
+    assert win.comparison.prefs["job"] == "2" and len(api.pending) == 2
+
+
+def test_top_plays_use_available_space_and_preserve_exact_values(window, analysis):
+    win = window
+    win.resize(1333, 945)
+    show_demo(win)
+    win._jump("top")
+    for width, language in ((1333, "zh_CN"), (1280, "en"), (1280, "zh_TW")):
+        win.resize(width, 720)
+        if i18n.current_language() != language:
+            choose_language(win, language)
+        QTest.qWait(40)
+        table = win.top_table
+        assert [i for i in range(15) if table.isColumnHidden(i)] == []
+        assert table.horizontalScrollBar().maximum() == 0
+        assert table.columnWidth(1) >= 215
+        play = analysis["top_plays"][0]
+        tip = table.item(0, 6).toolTip()
+        for column, key in enumerate(
+            ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), 6
+        ):
+            assert table.item(0, column).text() == f"{play[key]:,.0f}"
+            assert f"{play[key]:,.2f}" in tip
+        assert table.item(0, 13).text() == "0"
+        assert table.item(0, 14).text() == play["ended_at"][:10]
+    win.resize(1040, 720)
+    QTest.qWait(40)
+    assert table.isColumnHidden(10) and not table.isColumnHidden(11)
+    win.resize(900, 610)
+    QTest.qWait(40)
+    assert table.isColumnHidden(11)
+    i, play = next((i, p) for i, p in enumerate(analysis["top_plays"]) if p["miss"])
+    assert f"{play['pp_fc'] - play['pp']:+,.2f}" in table.item(i, 6).toolTip()
+    assert table.horizontalScrollBar().maximum() == 0
+    win.columns_button.click()
+    assert all(not table.isColumnHidden(i) for i in range(15))
+    win._on_top_header_click(9)
+    win.columns_button.click()
+    assert not table.isColumnHidden(9) and table.isColumnHidden(11)
+    assert table.horizontalScrollBar().maximum() == 0
+
+
+def test_top_plays_distinguish_zeros_from_missing_data(window, analysis):
+    sample = deepcopy(analysis)
+    plays = sample["top_plays"]
+    plays[0].update(combo=0, max_combo=111, miss=None, pp_accuracy=None, pp_fc=None)
+    plays[1].update(combo=42, max_combo=None, miss=0, pp_accuracy=0.0)
+    plays[2].update(combo=10131, max_combo=14265, title="A" * 64 + " <literal>",
+                    artist="B" * 42, version="Difficulty " * 8)
+    window.api.payload = sample
+    show_demo(window)
+    table = window.top_table
+    assert table.item(0, 12).text() == "0/111" and table.item(1, 12).text() == "42"
+    for col in (10, 13):
+        assert table.item(0, col).text() == "—"
+        assert table.item(1, col).text() == "0"
+    assert "IF FC" not in table.item(0, 6).toolTip()
+    assert "Acc pp" in table.item(1, 6).toolTip()
+    assert table.item(2, 12).text() == "10131/14265"
+    assert table.item(2, 12).toolTip() == "10,131/14,265"
+    title = table.cellWidget(2, 1).findChild(QLabel)
+    assert "[Diff" in title.text() and "… " in title.text()
+    assert "&lt;literal&gt;" in title.toolTip() and "<literal>" in title.accessibleName()

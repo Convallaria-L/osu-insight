@@ -1298,6 +1298,20 @@
     $("#top-plays .table-wrap").scrollTop = 0;
   }
 
+  // On phones move each existing group of mod icons below the map title.
+  // This keeps hover, tap and keyboard support without duplicating images.
+  const phoneScores = matchMedia("(max-width: 430px)");
+  function placeScoreMods() {
+    const embedded = phoneScores.matches && $("#top-plays").classList.contains("compact");
+    for (const row of $("#top-table").rows) {
+      const facts = row.cells[1].querySelector(".score-facts");
+      const column = row.cells[4];
+      const group = (embedded ? column : facts).querySelector(".mod-icons");
+      if (group) (embedded ? facts : column).prepend(group);
+    }
+  }
+  phoneScores.addEventListener("change", placeScoreMods);
+
   function renderTopPlays(plays) {
     const tbody = $("#top-table");
     for (const header of document.querySelectorAll("th[data-sort]")) {
@@ -1327,12 +1341,12 @@
       .map((p) => {
         const mods = p.mods || "NM";
         const accClass = p.acc >= 99 ? "acc-good" : p.acc >= 97 ? "acc-mid" : "";
-        const combo =
-          p.combo && p.max_combo
-            ? `${fmtInt(p.combo)}<span class="map-sub">/${fmtInt(p.max_combo)}</span>`
-            : "—";
+        const combo = p.combo != null && p.max_combo
+          ? `${fmtInt(p.combo)}<span class="map-sub">/${fmtInt(p.max_combo)}</span>`
+          : fmtInt(p.combo);
         const totalPp = p.pp ?? p.engine_pp;
-        const component = (value) => (value != null ? Math.round(Number(value)) : "—");
+        const stars = ui.starBadge(p.sr);
+        const accuracy = p.acc != null ? Number(p.acc).toFixed(2) + "%" : "—";
         const platform = p.platform || (p.is_lazer ? "lazer" : "stable");
         const platformClass = platform === "stable" ? "plat-stable" : "plat-lazer";
         const mapTitle =
@@ -1346,26 +1360,36 @@
           <td>
             ${mapTitle}
             <div class="map-sub">${esc(p.artist)} · [${esc(p.version)}]</div>
+            <div class="score-facts">
+              ${state.sortKey !== "sr" ? stars : ""}
+              ${state.sortKey !== "acc" ? `<span class="${accClass}">${accuracy}</span>` : ""}
+              ${p.miss && state.sortKey !== "miss" ? `<span class="miss-bad">${fmtInt(p.miss)} Miss</span>` : ""}
+            </div>
           </td>
           <td><span class="pill ${platformClass}">${esc(platform)}</span></td>
-          <td class="num">${p.sr != null ? Number(p.sr).toFixed(2) : "—"}★</td>
+          <td class="num">${stars}</td>
           <td>${modIconsHtml(mods)}</td>
-          <td class="num ${accClass}">${p.acc != null ? Number(p.acc).toFixed(2) + "%" : "—"}</td>
-          <td class="num pp-cell">${totalPp != null ? Math.round(totalPp) : "—"}</td>
-          <td class="num">${component(p.pp_aim)}</td>
-          <td class="num">${component(p.pp_speed)}</td>
-          <td class="num">${component(p.pp_reading)}</td>
-          <td class="num">${component(p.pp_accuracy)}</td>
-          <td class="num">${p.pp_fc != null ? Math.round(Number(p.pp_fc)) : "—"}</td>
+          <td class="num ${accClass}">${accuracy}</td>
+          <td class="num pp-cell">${fmtPp(totalPp)}</td>
+          <td class="num">${fmtPp(p.pp_aim)}</td>
+          <td class="num">${fmtPp(p.pp_speed)}</td>
+          <td class="num">${fmtPp(p.pp_reading)}</td>
+          <td class="num">${fmtPp(p.pp_accuracy)}</td>
+          <td class="num fc-cell">${fmtPp(p.pp_fc)}</td>
           <td class="num">${combo}</td>
-          <td class="num ${p.miss ? "miss-bad" : ""}">${p.miss ?? 0}</td>
+          <td class="num ${p.miss ? "miss-bad" : ""}">${fmtInt(p.miss)}</td>
           <td class="num">${fmtDate(p.ended_at)}</td>
         </tr>`;
       })
       .join("");
 
     const sortedColumn = $('th[aria-sort]').cellIndex;
-    for (const row of tbody.rows) row.cells[sortedColumn].classList.add("sorted-value");
+    sorted.forEach((play, i) => {
+      const cells = tbody.rows[i].cells;
+      cells[sortedColumn].classList.add("sorted-value");
+      ui.updatePpTip(cells[6], play);
+    });
+    if (phoneScores.matches) placeScoreMods();
     filterMaps();
     renderPpDiff(plays);
   }
@@ -1547,15 +1571,32 @@
       const card = toggle.closest("article");
       const expand = expanded => {
         card.classList.toggle("compact", !expanded);
+        if (card.id === "top-plays" && phoneScores.matches) placeScoreMods();
         toggle.textContent = expanded ? t("精简列") : t("全部列");
         toggle.setAttribute("aria-expanded", String(expanded));
         $(".table-wrap", card).scrollLeft = 0;
       };
-      const breakpoint = matchMedia(`(min-width: ${card.id === "top-plays" ? 1280 : 850}px)`);
-      const adapt = () => expand(breakpoint.matches);
-      adapt();
-      breakpoint.addEventListener("change", adapt);
-      toggle.addEventListener("click", () => expand(card.classList.contains("compact")));
+      if (card.id === "top-plays") {
+        const wrap = $(".table-wrap", card);
+        let manual = false;
+        new ResizeObserver(() => {
+          if (manual || !wrap.clientWidth) return;
+          const width = wrap.clientWidth;
+          card.classList.toggle("keep-fc", width >= 850 && width < 1120);
+          if (toggle.getAttribute("aria-expanded") !== String(width >= 1120)) expand(width >= 1120);
+        }).observe(wrap);
+        toggle.addEventListener("click", () => {
+          manual = true;
+          card.classList.remove("keep-fc");
+          expand(card.classList.contains("compact"));
+        });
+      } else {
+        const breakpoint = matchMedia("(min-width: 850px)");
+        const adapt = () => expand(breakpoint.matches);
+        adapt();
+        breakpoint.addEventListener("change", adapt);
+        toggle.addEventListener("click", () => expand(card.classList.contains("compact")));
+      }
     }
     $("#player-search").addEventListener("submit", event => {
       event.preventDefault();

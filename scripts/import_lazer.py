@@ -832,7 +832,7 @@ def calculate_lazer(input_path: Path, prepared: list[tuple], progress: ImportPro
                 if pp <= 0 or (previous.get("pp_aim") is not None and previous["pp"] >= pp):
                     continue
                 row = local_play(score, pp, None)
-                for key in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy"):
+                for key in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"):
                     row[key] = result.get(key)
                 best[bid] = row
 

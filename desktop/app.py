@@ -163,6 +163,36 @@ def selftest(out_dir: str) -> int:
             window._find_map()
             capture(window, "top")
 
+            # A previous result must survive Qt deleting the hidden dashboard,
+            # including its comparison timer. Never persist test preferences.
+            from app import config
+            from desktop.i18n import set_language
+
+            original_file, language = config.SETTINGS_FILE, api.settings.language
+            try:
+                config.SETTINGS_FILE = Path(temp) / "ui-test.json"
+                window.map_search.setText("quaver")
+                window._show_home()
+                for code in ("en", "zh_TW", "zh_CN", language):
+                    window._set_language(code)
+                    _pump(app, 35)
+                window._resume_dashboard()
+                _pump(app, 100)
+                table = window.top_table
+                if (
+                    window.stack.currentWidget() is not window.dashboard_page
+                    or window.map_search.text() != "quaver"
+                    or any(table.isColumnHidden(i) for i in range(15))
+                    or table.horizontalScrollBar().maximum()
+                    or "IF FC" not in table.item(0, 6).toolTip()
+                ):
+                    raise RuntimeError("Could not restore the score table after a language change")
+                window.map_search.clear()
+            finally:
+                config.SETTINGS_FILE = original_file
+                api.settings.language = language
+                set_language(language)
+
             dialog = ModFilterDialog(
                 window, window.data, query=partial(api.player_mod_filter, "demo_player")
             )

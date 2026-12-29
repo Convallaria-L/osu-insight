@@ -124,7 +124,7 @@ def test_demo_offline_and_no_cross_contamination(db):
     assert group["demo"] and len(group["members"]) == 100
     assert group["window"] == (130, 230) and group["rank"] == 180
     assert {p["rank"] for p in group["members"]} == set(range(130, 231)) - {180}
-    assert group["shares"][0]["base"] == 39.17
+    assert group["shares"][0]["base"] == 61.90
     for unit in ("pp", "shares"):
         axis = group[unit]
         assert len({r["histogram"]["start"] for r in axis}) == 1

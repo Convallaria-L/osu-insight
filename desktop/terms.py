@@ -10,6 +10,7 @@ from app.config import ASSET_ROOT
 from desktop.i18n import current_language, t
 
 _TERMS = json.loads((ASSET_ROOT / "web" / "terms.json").read_text(encoding="utf-8"))
+STAR_COLORS = _TERMS["stars"]
 _ALIASES = {"V2": "SV2", "RN": "RD"}
 
 

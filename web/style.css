@@ -619,7 +619,30 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 #mod-filter-btn { margin-left: auto; flex-shrink: 0; }
 #section-picker, #top-jump { display: none; }
 #top-plays .column-toggle { margin-right: auto; }
+#top-plays :is(td, th) { padding-inline: 5px; }
+#top-plays th { text-transform: none; letter-spacing: normal; font-size: .72rem; }
+#top-plays th:is(:first-child, [data-sort]) { text-align: right; }
+#top-plays .fc-cell { color: var(--pink-soft); }
+#top-plays .mod-icons { max-width: 90px; }
+.star-badge {
+  display: inline-block; padding: 1px 6px; font-size: .69rem; font-weight: 750;
+  line-height: 18px; border-radius: 10px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+#top-plays .score-facts { display: none; }
+@media (max-width: 660px) {
+  #top-plays.compact .score-facts {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px;
+    margin-top: 5px; font-size: .73rem; font-weight: 600;
+  }
+  #top-plays .score-facts .mod-icon { height: 15px; }
+  #top-plays .score-facts .mod-icons { gap: 2px; max-width: 100%; }
+  #top-plays .score-facts .miss-bad { white-space: nowrap; }
+}
+#top-plays .table-note { margin: 10px 0 6px; }
+td[data-tip] { cursor: help; }
+td[data-tip]:focus-visible { outline: 2px solid var(--pink); outline-offset: -2px; }
 #top-plays.compact tr > :nth-child(n+8):nth-child(-n+12) { display: none; }
+#top-plays.compact.keep-fc tr > :nth-child(12) { display: table-cell; }
 #mod-result-card .column-toggle { display: none; }
 @media (max-width: 849px) {
   #mod-result-card .column-toggle { display: inline-block; }

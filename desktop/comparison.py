@@ -156,6 +156,13 @@ class Distribution(QWidget):
         painter.end()
 
 
+def cancel_comparison(api, prefs):
+    """A comparison job can outlive its panel while the dashboard is hidden."""
+    key = prefs.pop("job", "")
+    if key:
+        api.comparisons.cancel(key)
+
+
 class ComparisonPanel(QFrame):
     def __init__(self, api, payload, source, prefs, setup):
         super().__init__()
@@ -292,11 +299,12 @@ class ComparisonPanel(QFrame):
             self.start()
         self.sync_body()
 
-    def stop(self):
+    def pause_polling(self):
         self.timer.stop()
-        key = self.prefs.pop("job", "")
-        if key:
-            self.api.comparisons.cancel(key)
+
+    def stop(self):
+        self.pause_polling()
+        cancel_comparison(self.api, self.prefs)
 
     def stop_and_reload(self):
         self.stop()

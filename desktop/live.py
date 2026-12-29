@@ -230,11 +230,7 @@ class LivePanel(QWidget):
                     continue
                 acc = p.get("acc")
                 pp = p.get("pp")
-                pp_tip = "\n".join(
-                    f"{tr(name)}   {p['pp_' + key]:,.2f} pp"
-                    for key, name in profile.AXIS_LABELS.items()
-                    if p.get("pp_" + key) is not None
-                )
+                pp_tip = widgets.score_pp_tip(p)
                 for col, text in enumerate(
                     (
                         str(p.get("position") or i + 1) if pp is not None else "—",

@@ -169,7 +169,7 @@ def test_interleaved_pages_skills_and_tags_are_live_but_never_saved_early(tmp_pa
         maps_started.set()
         assert tags_started.wait(3)
         for row in bundle.scores:
-            row.update(pp_aim=30.0, pp_speed=16.0, pp_reading=12.0, pp_accuracy=4.0)
+            row.update(pp_aim=30.0, pp_speed=16.0, pp_reading=12.0, pp_accuracy=4.0, pp_fc=315.0)
             bundle.attributes[(row["beatmap_id"], row["mods_sig"])] = {"star_rating": 4.0}
         map_progress(len(bundle.scores), len(bundle.scores))
 
@@ -192,6 +192,7 @@ def test_interleaved_pages_skills_and_tags_are_live_but_never_saved_early(tmp_pa
     assert frames[-1]["skills3"]["pp"] == saved["skills3"]["pp"]
     assert frames[-1]["tag_frequencies"] == saved["tag_frequencies"]
     assert frames[1]["top_plays"][0]["title"] == "Chart 1"
+    assert frames[-1]["top_plays"][0]["pp_fc"] == saved["top_plays"][0]["pp_fc"] == 315.0
     assert not frames[1]["top_plays"][0].get("pp_aim")
 
 

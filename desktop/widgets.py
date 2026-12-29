@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from html import escape
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
 from app.config import ASSET_ROOT
 from desktop import theme
 from desktop.i18n import t as tr
-from desktop.terms import mod_parts, mod_text, tag_text
+from desktop.terms import STAR_COLORS, mod_parts, mod_text, tag_text
 
 ICON_DIR = ASSET_ROOT / "web" / "icons" / "mods"
 _ICON_CACHE: dict[str, QPixmap] = {}
@@ -67,17 +68,77 @@ class RankItem(QTableWidgetItem):
         return self.order < other.order
 
 
-class ScoreTable(QTableWidget):
-    """Stretch the title when possible, but keep it readable on small screens."""
+class ScoreTitle(QLabel):
+    """Keep both the beatmap and its difficulty readable as the table resizes."""
+
+    def __init__(self, play: dict):
+        super().__init__()
+        self.map_id = int(play.get("beatmap_id") or 0)
+        self.title = str(play.get("title") or "—")
+        artist, version = play.get("artist"), play.get("version")
+        self.artist, self.version = artist or "", version or ""
+        self.detail = " · ".join(filter(None, (self.artist, f"[{version}]" if version else "")))
+        extra = [str(play["rank"])] if play.get("rank") else []
+        if play.get("length"):
+            minutes, seconds = divmod(int(play["length"]), 60)
+            extra.append(f"{minutes}:{seconds:02}")
+        lines = [s for s in (self.title, self.detail, " · ".join(extra)) if s]
+        self.setAccessibleName("\n".join(lines))
+        self.setToolTip("<qt>" + "<br>".join(map(escape, lines)) + "</qt>")
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setOpenExternalLinks(self.map_id > 0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setStyleSheet("background: transparent;")
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if event.size().width() == event.oldSize().width():
+            return
+        width = max(1, self.contentsRect().width() - 2)
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPixelSize(13)
+        title = escape(QFontMetrics(font).elidedText(self.title, Qt.TextElideMode.ElideRight, width))
+        style = f"color:{theme.TEXT};text-decoration:none;font-size:13px;font-weight:700;"
+        if self.map_id > 0:
+            link = f"<a href='https://osu.ppy.sh/b/{self.map_id}' style='{style}'>{title}</a>"
+        else:
+            link = f"<span style='{style}'>{title}</span>"
+        font.setBold(False)
+        font.setPixelSize(12)
+        metrics = QFontMetrics(font)
+        detail = self.detail
+        if metrics.horizontalAdvance(detail) > width:
+            if self.artist and self.version:
+                budget = max(1, width - metrics.horizontalAdvance(" · []") - 3)
+                share = max(budget * 2 // 5, budget - metrics.horizontalAdvance(self.version))
+                artist = metrics.elidedText(self.artist, Qt.TextElideMode.ElideRight, share)
+                room = max(1, budget - metrics.horizontalAdvance(artist))
+                diff = metrics.elidedText(self.version, Qt.TextElideMode.ElideMiddle, room)
+                detail = f"{artist} · [{diff}]"
+            else:
+                detail = metrics.elidedText(detail, Qt.TextElideMode.ElideMiddle, width)
+        if detail:
+            link += f"<br><span style='color:{theme.MUTED};font-size:12px;'>{escape(detail)}</span>"
+        self.setText(link)
+
+
+class ScoreTable(QTableWidget):
+    """Stretch the title when possible, but keep it readable on small screens."""
+
+    MIN_TITLE_WIDTH = 185
+    viewportWidthChanged = Signal()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.viewportWidthChanged.emit()
         self.fit_title()
 
     def fit_title(self) -> None:
         if self.columnCount() > 1:
             fixed = self.horizontalHeader().length() - self.columnWidth(1)
-            self.setColumnWidth(1, max(215, self.viewport().width() - fixed))
+            self.setColumnWidth(1, max(self.MIN_TITLE_WIDTH, self.viewport().width() - fixed))
 
 
 def fmt_int(value: Any) -> str:
@@ -92,6 +153,27 @@ def fmt_pp(value: Any) -> str:
         return f"{float(value):,.0f}"
     except (TypeError, ValueError):
         return "—"
+
+
+def score_pp_tip(play: dict) -> str:
+    """Show precise score values even when the component columns are collapsed."""
+    total = play.get("pp")
+    if total is None:
+        total = play.get("engine_pp")
+    lines = [f"{tr('总 pp')}   {total:,.2f}"] if total is not None else []
+    for key, name in (
+        ("pp_aim", "Aim pp"), ("pp_speed", "Speed pp"),
+        ("pp_reading", "Reading pp"), ("pp_accuracy", "Acc pp"),
+    ):
+        value = play.get(key)
+        if value is not None:
+            lines.append(f"{tr(name)}   {value:,.2f}")
+    fc = play.get("pp_fc")
+    if fc is not None:
+        delta = fc - total if total is not None else 0
+        change = f"  ({delta:+,.2f})" if abs(delta) >= 0.005 else ""
+        lines.append(f"{tr('IF FC 总 pp')}   {fc:,.2f}{change}")
+    return "\n".join(lines)
 
 
 def fmt_date(value: Any) -> str:
@@ -975,29 +1057,9 @@ class StarRatingDelegate(QStyledItemDelegate):
     below 6.5★ and yellow (osu!'s Yellow #ffcc22) from 6.5★ upwards.
     """
 
-    _STOPS: list[tuple[float, str]] = [
-        (0.1, "#4290fb"),
-        (1.25, "#4fc0ff"),
-        (2.0, "#4fffd5"),
-        (2.5, "#7cff4f"),
-        (3.3, "#f6f05c"),
-        (4.2, "#ff8068"),
-        (4.9, "#ff4e6f"),
-        (5.8, "#c645b8"),
-        (6.7, "#6563de"),
-        (7.7, "#18158e"),
-        (9.0, "#000000"),
-        (10.0, "#000000"),
-    ]
-
-    # osu.Game OsuColour.STAR_DIFFICULTY_TEXT_SPECTRUM (>= 9★).
-    _TEXT_STOPS: list[tuple[float, str]] = [
-        (9.0, "#f6f05c"),
-        (9.9, "#ff8068"),
-        (10.6, "#ff4e6f"),
-        (11.5, "#c645b8"),
-        (12.4, "#6563de"),
-    ]
+    # Both views use the same difficulty / high-star text spectra.
+    _STOPS = STAR_COLORS["background"]
+    _TEXT_STOPS = STAR_COLORS["text"]
 
     @staticmethod
     def _rgb(hex_color: str) -> tuple[int, int, int]:

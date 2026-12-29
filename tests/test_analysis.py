@@ -6,14 +6,14 @@ import pytest
 
 from app.analysis.pipeline import analyze
 from app.analysis.skills import compute_skills
-from app.demo import load_demo_bundle
+from app.demo import DEMO_ENGINE, load_demo_bundle
 
 
 def test_demo_pipeline_reconciles_and_shapes():
     bundle = load_demo_bundle()
     result = analyze(
         bundle,
-        engine_version="demo-rosu-pp-py@4.0.2",
+        engine_version=DEMO_ENGINE,
         algorithm_epoch="2026-07",
         demo=True,
     )
@@ -25,6 +25,13 @@ def test_demo_pipeline_reconciles_and_shapes():
     )
     assert len(result["top_plays"]) == min(200, len(bundle.scores))
     assert result["top_plays"][0]["pp"] >= result["top_plays"][-1]["pp"]
+    assert bundle.user["maximum_combo"] == max(s["max_combo"] for s in bundle.scores)
+    assert not result["skills3"].get("proxy")
+    for play in result["top_plays"]:
+        assert all(play[k] is not None for k in (
+            "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc",
+        ))
+    assert any(p["miss"] and p["pp_fc"] > p["pp"] for p in result["top_plays"])
     assert result["archetype"]["key"]
     assert result["archetype"]["label"]
     assert 0.0 <= result["archetype"]["confidence"] <= 1.0

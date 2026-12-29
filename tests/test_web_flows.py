@@ -345,7 +345,7 @@ def test_web_peer_distribution_named_player_and_mobile_layout(site):
     page.keyboard.press("ArrowRight")
     assert "人" in page.inner_text(".comparison-line.aim .graph-tip")
     page.click('[data-unit="shares"]')
-    assert page.inner_text(".comparison-line.aim strong") == "39.17%"
+    assert page.inner_text(".comparison-line.aim strong") == "61.90%"
     for width in (1280, 768, 540, 390, 320):
         page.set_viewport_size({"width":width,"height":800})
         assert page.evaluate("document.body.scrollWidth") == width
@@ -442,6 +442,7 @@ def test_web_progressive_profile_preserves_search_and_drafts(site):
     page.press("#setup-client-secret", "Enter")
     page.wait_for_selector("#live-rows tr:nth-child(4)")
     assert page.inner_text("#live-user") == "Alice"
+    assert "IF FC" in page.locator("#live-rows tr td:last-child").first.get_attribute("data-tip")
     page.keyboard.press("Control+f")
     assert page.locator("#live-search").evaluate("el => el === document.activeElement")
     page.fill("#live-search", "quaver")
@@ -544,3 +545,49 @@ def test_live_reordering_keeps_the_focused_map_and_unrated_plays(site):
     assert row.locator("td").last.inner_text() == "83"
     site.finish.set()
     page.wait_for_selector("#dashboard:visible")
+
+
+def test_web_score_table_full_compact_and_language_change(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector("#top-table tr")
+    table = page.locator("#top-plays")
+    table.scroll_into_view_if_needed()
+    toggle = table.locator(".column-toggle")
+    first = table.locator("#top-table tr").first
+    for width, language in ((1333, "zh_CN"), (1280, "en"), (1280, "zh_TW")):
+        page.set_viewport_size({"width": width, "height": 820})
+        page.click("#setup-btn")
+        page.select_option("#ui-language", language)
+        page.click("#setup-close")
+        page.wait_for_selector('#top-plays .column-toggle[aria-expanded="true"]')
+        assert table.locator("thead th:visible").count() == 15
+        assert table.locator(".table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")
+        assert "—" not in first.inner_text()
+        first.locator(".pp-cell").focus()
+        tip = page.inner_text(".term-tip")
+        for name in ("Aim pp", "Speed pp", "Reading pp", "Acc pp", "IF FC"):
+            assert name in tip
+        page.keyboard.press("Escape")
+        assert not page.is_visible(".term-tip")
+    page.set_viewport_size({"width": 1024, "height": 780})
+    page.wait_for_selector('#top-plays .column-toggle[aria-expanded="false"]')
+    assert table.locator('[data-sort="pp_fc"]').is_visible()
+    assert not table.locator('[data-sort="pp_accuracy"]').is_visible()
+    page.set_viewport_size({"width": 390, "height": 750})
+    page.wait_for_selector('[data-sort="pp_fc"]', state="hidden")
+    facts = first.locator(".score-facts")
+    assert facts.is_visible() and "%" in facts.inner_text()
+    assert "★" in facts.locator(".star-badge").inner_text()
+    assert facts.locator(".mod-icon").first.is_visible()
+    facts.locator(".mod-icon").first.click()
+    assert "(HD)" in page.inner_text(".term-tip")
+    first.locator(".pp-cell").click()
+    assert "IF FC" in page.inner_text(".term-tip")
+    toggle.click()
+    assert not facts.is_visible()
+    assert first.locator("td:nth-child(5) .mod-icon").first.is_visible()
+    table.locator('[data-sort="pp_reading"] button').click()
+    toggle.click()
+    assert table.locator('[data-sort="pp_reading"][aria-sort="descending"]').is_visible()
+    assert table.locator(".table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")

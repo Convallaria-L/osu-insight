@@ -284,10 +284,7 @@ def analyze(
     if len(valid) < 20:
         warnings.append(f"有效成绩只有 {len(valid)} 条，画像仅作方向参考。")
     if demo or bundle.source == "demo":
-        warnings.append(
-            "当前是演示数据：使用真实 .osu 谱面 + rosu-pp（2025-10 算法）+ 合成成绩，"
-            "不代表任何真实玩家。"
-        )
+        warnings.append("当前是演示数据：玩家、成绩和对比样本均为合成示例。")
 
     return {
         "user": {

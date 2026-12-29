@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osu-insight"
-version = "0.3.1"
+version = "0.3.2"
 description = "Analyze osu! scores and player skill: pp components, ranked peers and top plays."
 license = {text = "MIT"}
 classifiers = ["License :: OSI Approved :: MIT License"]

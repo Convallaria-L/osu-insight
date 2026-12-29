@@ -535,6 +535,8 @@ EN: dict[str, str] = {
     "每条成绩的总 pp；纵轴为占比；橙色虚线（旁标数值）为中位数，粉色圆点为峰值（标注横纵坐标）。": "Each score's total pp; y = share; orange dashed line (with value) = median, pink dot = peak (labelled).",
     " · AIM / SPEED / READING 为纯三轴分量；ACC PP 与 BONUS 单列，不计入三元图": " · AIM / SPEED / READING are the pure three component pp values; ACC PP and BONUS are listed separately and not part of the radar",
     "IF FC 总 pp": "IF FC total pp",
+    "悬停总 pp 查看各项明细。四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。": "Hover over Total pp for details. The four components do not add up directly. IF FC assumes the same accuracy, no misses and full combo.",
+    "点按或悬停总 pp 查看各项明细。四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。": "Tap or hover over Total pp for details. The four components do not add up directly. IF FC assumes the same accuracy, no misses and full combo.",
     "按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。三元图仅含 AIM / SPEED / READING 三项；ACC PP 与 BONUS 单列显示。": "Official pp components (Aim / Speed / Reading) of the best score per map (Top 200), weighted by 0.95^i and normalised; the centre offset shows tendency, not a percentile. The radar only contains AIM / SPEED / READING; ACC PP and BONUS are listed separately.",
     " · 官方总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus，单项相加不等于总 pp": " · official total pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus; the individual items do not add up to the total pp",
     "总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12（官方公式，所以四项相加不等于总 pp）；IF FC = 保持当前 accuracy、miss=0、满连击重算。": "Total pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 (official formula, so the four components do not add up to the total); IF FC = recomputed with the same accuracy, miss=0 and full combo.",

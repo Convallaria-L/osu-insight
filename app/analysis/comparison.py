@@ -43,10 +43,13 @@ def demo_examples(rank: int = 180) -> list[dict]:
     )
     players = []
     for i, other in enumerate(positions):
-        total = 15183 + (rank - other) * 5
-        aim = round(max(0.23, min(0.49, random.gauss(0.357, 0.039))), 4)
-        speed = round(max(0.24, min(0.46, random.gauss(0.337, 0.037) + (0.357 - aim) / 2)), 4)
-        shares = dict(zip(AXES3, (aim, speed, round(1 - aim - speed, 4))))
+        # Fictional variations around the bundled demo's scale. Its three
+        # weighted components exclude the accuracy and bonus components.
+        total = 15891 + (rank - other) * 5
+        component_total = total * 0.875
+        aim = round(max(0.38, min(0.73, random.gauss(0.575, 0.052))), 4)
+        reading = round(max(0.04, min(0.22, random.gauss(0.112, 0.02))), 4)
+        shares = dict(zip(AXES3, (aim, round(1 - aim - reading, 4), reading)))
         players.append(
             {
                 "id": str(i + 1),
@@ -54,7 +57,7 @@ def demo_examples(rank: int = 180) -> list[dict]:
                 "rank": other,
                 "total": total,
                 "shares": shares,
-                "pp": {k: round(v * total, 2) for k, v in shares.items()},
+                "pp": {k: round(v * component_total, 2) for k, v in shares.items()},
                 "sample": 32,
                 "available": 32,
                 "scope": "demo",

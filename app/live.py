@@ -39,6 +39,7 @@ PLAY_FIELDS = (
     "pp_speed",
     "pp_reading",
     "pp_accuracy",
+    "pp_fc",
 )
 
 
@@ -142,7 +143,7 @@ class LiveProfile:
         for play in self.state.get("top_plays", ()):
             score = best.get(play["beatmap_id"], {})
             components = {
-                k: score.get(k) for k in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy")
+                k: score.get(k) for k in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc")
             }
             current.append({**play, **components})
         self.update(top_plays=current, skills3=compute_skills3(current))

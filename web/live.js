@@ -89,23 +89,6 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
     }
   }
 
-  function components(plays) {
-    for (const [i, row] of [...rows.rows].entries()) {
-      const play = plays[i];
-      const summary = [["aim",t("瞄准")], ["speed",t("速度")], ["reading",t("读图")]]
-        .filter(([axis]) => play["pp_"+axis] != null)
-        .map(([axis,label]) => `${label}  ${Number(play["pp_"+axis]).toFixed(2)} pp`);
-      const cell = row.cells[4];
-      if (summary.length && cell.dataset.tip !== summary.join("\n")) {
-        cell.dataset.tip = summary.join("\n");
-        cell.setAttribute("aria-description", cell.dataset.tip);
-      } else if (!summary.length && cell.dataset.tip) {
-        delete cell.dataset.tip;
-        cell.removeAttribute("aria-description");
-      }
-    }
-  }
-
   function render(task) {
     const data = task.preview;
     const active = Boolean(data?.user);
@@ -125,7 +108,7 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
     const plays = data.top_plays || [];
     list(plays);
     const skills = data.skills3;
-    if (skills?.shares) components(plays);
+    plays.forEach((play, i) => ui.updatePpTip(rows.rows[i].cells[4], play));
     $("#live-sample").textContent = plays.length ? `${skills?.sample || 0} / ${plays.length}` : "";
     $("#live-skills").innerHTML = skills?.shares
       ? `<div class="live-mix" aria-hidden="true" style="--a:${Number(skills.shares.aim)*100}%;--r:${100-Number(skills.shares.reading)*100}%"></div>` +

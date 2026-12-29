@@ -9,6 +9,7 @@ from app.ingest import Bundle
 
 DEMO_PATH = ASSET_ROOT / "demo" / "bundle.json"
 DEMO_USER_ID = 9_990_001
+DEMO_ENGINE = "demo-ppy.osu.Game@2026.1204.0"
 
 
 def load_demo_bundle(path: Path | None = None) -> Bundle:

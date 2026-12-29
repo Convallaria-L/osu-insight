@@ -101,6 +101,39 @@ function createInterface({$, esc}) {
     const mods = parts(p.mods).flatMap(code => [code, name(code), ...(catalog.mods?.[code] || [])]);
     return [p.title, p.artist, p.version, p.beatmap_id, p.mods || "NM", p.platform, ...mods].join(" ").toLowerCase();
   }
+  function difficultyColor(stops, rating) {
+    const i = stops.findIndex(([x]) => x >= rating);
+    if (i < 0) return stops[stops.length - 1][1];
+    if (i === 0) return stops[0][1];
+    const [lo, a] = stops[i - 1], [hi, b] = stops[i];
+    const weight = ((rating - lo) * 100 / (hi - lo)).toFixed(2);
+    return `color-mix(in srgb, ${a}, ${b} ${weight}%)`;
+  }
+  function starBadge(value) {
+    const sr = Number(value);
+    if (value == null || !Number.isFinite(sr)) return "—";
+    if (!catalog.stars) return sr.toFixed(2) + "★";
+    const bg = sr < 0.1 ? "#aaa" : difficultyColor(catalog.stars.background, sr);
+    const fg = sr < 6.5 ? "#000c" : sr < 9 ? "#ffd966" : difficultyColor(catalog.stars.text, sr);
+    return `<span class="star-badge" style="background:${bg};color:${fg}">${sr.toFixed(2)}★</span>`;
+  }
+
+  const exactPp = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  function scorePpTip(play) {
+    const pp = play.pp ?? play.engine_pp;
+    const lines = [[t("总 pp"), pp], ["Aim pp", play.pp_aim], ["Speed pp", play.pp_speed],
+      ["Reading pp", play.pp_reading], ["Acc pp", play.pp_accuracy]]
+      .filter(([, value]) => value != null)
+      .map(([label, value]) => label + "   " + exactPp.format(value));
+    if (play.pp_fc != null) {
+      const diff = play.pp_fc - pp;
+      const delta = pp == null || Math.abs(diff) < 0.005 ? "" :
+        "  (" + (diff > 0 ? "+" : "") + exactPp.format(diff) + ")";
+      lines.push(t("IF FC 总 pp") + "   " + exactPp.format(play.pp_fc) + delta);
+    }
+    return lines.join("\n");
+  }
+
   function tagHtml(tag) {
     const raw = String(tag || "").trim();
     const entry = catalog.tags?.[raw.toLowerCase()];
@@ -138,6 +171,24 @@ function createInterface({$, esc}) {
     (node.closest("dialog") || document.body).append(tip);
     positionTip();
   }
+  function updatePpTip(cell, play) {
+    const text = scorePpTip(play);
+    if (cell.dataset.tip === text) return;
+    if (text) {
+      cell.dataset.tip = text;
+      cell.tabIndex = 0;
+      cell.setAttribute("aria-description", text);
+      if (cell === anchor) {
+        tip.textContent = text;
+        positionTip();
+      }
+    } else if (cell.dataset.tip) {
+      if (cell === anchor) hideTip();
+      delete cell.dataset.tip;
+      cell.removeAttribute("tabindex");
+      cell.removeAttribute("aria-description");
+    }
+  }
   function positionTip() {
     if (!anchor) return;
     const box = anchor.getBoundingClientRect();
@@ -168,5 +219,5 @@ function createInterface({$, esc}) {
   document.addEventListener("scroll", positionTip, true);
   document.addEventListener("close", hideTip, true);
   window.addEventListener("resize", hideTip);
-  return {init, t, parts, name, modIconsHtml, searchText, tagBars, hideTip, language: () => language};
+  return {init, t, parts, name, modIconsHtml, searchText, starBadge, tagBars, updatePpTip, hideTip, language: () => language};
 }
