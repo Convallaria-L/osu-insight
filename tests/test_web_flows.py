@@ -591,3 +591,25 @@ def test_web_score_table_full_compact_and_language_change(site):
     toggle.click()
     assert table.locator('[data-sort="pp_reading"][aria-sort="descending"]').is_visible()
     assert table.locator(".table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")
+
+
+def test_web_pp_tip_fits_after_switching_from_desktop_to_phone(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector("#top-table tr")
+    plays = page.locator("#top-table .pp-cell")
+    plays.first.hover()
+    assert page.locator(".term-tip").bounding_box()["x"] > 390
+    page.keyboard.press("Escape")
+    for width, height in ((390, 815), (568, 315), (320, 640)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_selector('#top-plays .column-toggle[aria-expanded="false"]')
+        target = plays.nth(2)
+        target.evaluate("el => el.scrollIntoView({block:'center'})")
+        target.click()
+        tip = page.locator(".term-tip")
+        assert "IF FC" in tip.inner_text()
+        box = tip.bounding_box()
+        assert box["x"] >= 7 and box["x"] + box["width"] <= width - 7
+        assert box["y"] >= 7 and box["y"] + box["height"] <= height - 7
+        page.keyboard.press("Escape")
