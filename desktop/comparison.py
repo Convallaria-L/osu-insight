@@ -7,7 +7,6 @@ from html import escape
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -23,7 +22,7 @@ from app.services import ServiceError
 from desktop import theme
 from desktop.i18n import t as tr
 from desktop.profile import AXIS_LABELS, action, colors, tabs
-from desktop.widgets import fmt_pp, label
+from desktop.widgets import MenuPicker, fmt_pp, label
 
 MESSAGES = {
     "credentials": "在线对比需要先绑定 osu! API。",
@@ -46,19 +45,6 @@ def plain(text="", role="muted", wrap=True):
     result.setTextFormat(Qt.TextFormat.PlainText)
     result.setText(text)
     return result
-
-
-class PlayerPicker(QComboBox):
-    """The application stylesheet suppresses Windows' default combo arrow."""
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(theme.MUTED), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        x, y = self.width() - 15, self.height() / 2
-        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
-        p.end()
 
 
 class PairBars(QWidget):
@@ -226,7 +212,7 @@ class ComparisonPanel(QFrame):
         self.target.setText(prefs.get("target", ""))
         self.target.returnPressed.connect(self.lookup)
         self.target.textEdited.connect(self.edited)
-        self.choices = PlayerPicker()
+        self.choices = MenuPicker()
         self.choices.setAccessibleName(tr("已分析的玩家"))
         self.choices.setMinimumWidth(190)
         self.choices.setMaximumWidth(280)
@@ -314,7 +300,11 @@ class ComparisonPanel(QFrame):
 
     def stop_and_reload(self):
         self.stop()
-        self.start()
+        result = self.prefs.get("result") or {}
+        if result.get("preview_size"):
+            self.render({**result, "paused": True})
+        else:
+            self.start()
 
     def select(self, kind):
         self.prefs["collapsed"] = False
@@ -405,13 +395,22 @@ class ComparisonPanel(QFrame):
             return
         task = self.api.comparisons.read(key)
         if task["status"] == "running":
-            if task.get("stage") == "calculate":
-                self.message.setText(
-                    tr("正在计算技能分量  {i} / {n}", i=task["index"], n=task["count"])
-                )
-                preview = task.get("preview")
-                if preview and preview["count"] != self.preview_index:
-                    self.preview_index = preview["count"]
+            if task.get("stage") in {"calculate", "quick"}:
+                preview = task.get("preview") or {}
+                status = []
+                if preview.get("discovered"):
+                    status.append(tr("找到 {n} 位候选", n=preview["discovered"]))
+                status.append(tr(
+                    "正在生成前 20 张速览 · {i}/{n} 人" if task["stage"] == "quick"
+                    else "正在计算技能分量  {i} / {n}", i=task["index"], n=task["count"]
+                ))
+                if preview.get("maps"):
+                    done, total = preview["maps"]
+                    status.append(tr("谱面 {done}/{total}", done=done, total=total))
+                self.message.setText("  ·  ".join(status))
+                version = (preview.get("count"), preview.get("preview_size"))
+                if "window" in preview and version != self.preview_index:
+                    self.preview_index = version
                     self.set_range(preview)
                     if preview.get("members"):
                         self.prefs["result"] = preview
@@ -506,7 +505,8 @@ class ComparisonPanel(QFrame):
                 value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.figure.addWidget(value, i, j)
         if group:
-            note = tr("圆点是本人，竖线是中位数，色带表示中间 50% 的玩家。")
+            note = tr("当前按每人前 20 张谱面比较。") if data.get("preview_size") else ""
+            note += tr("圆点是本人，竖线是中位数，色带表示中间 50% 的玩家。")
             if data["count"] < 10:
                 note += tr("样本较少，仅供参考。")
             if ratio:
@@ -529,17 +529,27 @@ class ComparisonPanel(QFrame):
 
     def set_range(self, data):
         low, high = data["window"]
-        text = tr("合成示例") + " · " if data.get("demo") else ""
-        text += tr(
+        if not data["count"]:
+            self.subtitle.setText(tr("全球 #{rank}", rank=f'{data["rank"]:,}'))
+            return
+        prefixes = []
+        if data.get("demo"):
+            prefixes.append(tr("合成示例"))
+        if data.get("preview_size"):
+            prefixes.append(tr("前 20 张速览"))
+        if data.get("expanded"):
+            prefixes.append(tr("相近排名"))
+        text = tr(
             "全球 #{low}–#{high} · {n}/{total} 人",
             low=f"{low:,}",
             high=f"{high:,}",
             n=data["count"],
             total=data["capacity"],
         )
-        if data.get("region"):
-            text += " · " + tr("从 {region} 区补充", region=data["region"])
-        self.subtitle.setText(text)
+        regions = data.get("sample_regions", [])
+        if data.get("expanded") and len(regions) == 1:
+            text += " · " + regions[0]
+        self.subtitle.setText(" · ".join([*prefixes, text]))
 
     def render(self, data):
         self.prefs["result"] = data
@@ -592,16 +602,32 @@ class ComparisonPanel(QFrame):
         if issue:
             text = tr(MESSAGES.get(issue, "对比未完成，请重试。"))
             if issue == "insufficient":
-                text = tr("已找到 {n} 位邻近玩家，至少需要 3 位才能显示分布。", n=data["count"])
-                self.note.setText(tr("可以先分析排名相邻的玩家，或切换到指定玩家。"))
-                if data.get("online"):
-                    self.note.setText(
-                        tr(
-                            "最多读取 100 人的公开成绩并下载缺失谱面。首次计算耗时较长，可随时停止并保留进度。"
-                        )
-                    )
-                elif data.get("rank", 0) > 10000 and self.context["mode"] == "official":
-                    self.note.setText(tr("超出可查询的排行榜范围，只统计已有分析。"))
+                count = data["count"]
+                notes = []
+                if data.get("warning") == "network":
+                    text = tr("候选玩家的成绩未能完整读取，请检查网络后重试。")
+                elif data.get("searched"):
+                    if data.get("discovered"):
+                        text = tr("已查到 {n} 位候选，{valid} 位达到统计要求，至少需要 3 位。",
+                                  n=data["discovered"], valid=count)
+                        notes.append(tr("每人至少需要 20 条可计算成绩，分量覆盖率不低于 80%。"))
+                    else:
+                        text = tr("可查榜单内暂未找到相近名次。")
+                    if data.get("regions"):
+                        notes.append(tr("已查地区榜 {regions}", regions=" / ".join(data["regions"])))
+                elif data.get("online"):
+                    if not count:
+                        text = tr("本机还没有同水平样本，尚未联网查找。")
+                        self.more.setText(tr("联网查找同水平玩家"))
+                    else:
+                        text = tr("本机有 {n} 位可比玩家，至少需要 3 位才能显示分布。", n=count)
+                    if data.get("flexible"):
+                        notes.append(tr("优先取全球名次最接近的 100 人，名次差不超过 1%。"))
+                    notes.append(tr("先用每人前 20 张谱面速览，再补全成绩。会下载缺失谱面，可随时停止。"))
+                else:
+                    text = tr("本机有 {n} 位可比玩家，至少需要 3 位才能显示分布。", n=count)
+                    notes.append(tr("可以先分析排名相邻的玩家，或切换到指定玩家。"))
+                self.note.setText(" ".join(notes))
             elif issue == "no_rank" and data.get("online"):
                 text = tr("本地成绩没有全球排名，可用玩家 ID 联网匹配。")
                 self.more.setText(tr("查询排名并比较"))
@@ -646,6 +672,11 @@ class ComparisonPanel(QFrame):
                     "最多读取 100 人的公开成绩并下载缺失谱面。首次计算耗时较长，可随时停止并保留进度。"
                 )
             )
+        if data.get("paused"):
+            self.message.setText(tr("已停止，保留当前速览。"))
+            self.message.show()
+            self.more.setText(tr("继续计算"))
+            self.members.hide()
         self.show_chart(data)
 
     def refresh_listing(self):
@@ -671,6 +702,13 @@ class ComparisonPanel(QFrame):
                     tr("按分析时的全球排名选取，排除本人。至少 20 条成绩，分量覆盖率不低于 80%。")
                 )
             )
+            if data.get("expanded"):
+                html.append(" " + escape(tr(
+                    "全球前后 50 名内有 {n} 人，其余样本的全球名次差不超过 1%。",
+                    n=data["exact_count"],
+                )))
+            if data.get("sample_regions"):
+                html.append(" " + escape(tr("样本地区 {regions}", regions=" / ".join(data["sample_regions"]))))
             html.append(" " + escape(tr("点玩家名可直接比较。")))
         html.append('<table width="100%" cellspacing="0" cellpadding="4">')
         html.append("<tr>" + "".join(f"<td><b>{escape(t)}</b></td>" for t in headers) + "</tr>")

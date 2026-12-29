@@ -213,7 +213,8 @@
       "count_sliders": 293,
       "count_spinners": 1,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": []
     },
     "915210": {
       "id": 915210,
@@ -237,7 +238,23 @@
       "count_sliders": 208,
       "count_spinners": 1,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": [
+        "skillset/jumps",
+        "jumps/cross-screen",
+        "expression/simple",
+        "expression/progression",
+        "jumps/stamina",
+        "style/hexgrid",
+        "expression/difficulty spike",
+        "streams/bursts",
+        "expression/repetition",
+        "jumps/linear",
+        "jumps/sharp",
+        "tech/aim control",
+        "skillset/precision",
+        "skillset/streams"
+      ]
     },
     "412288": {
       "id": 412288,
@@ -261,7 +278,19 @@
       "count_sliders": 383,
       "count_spinners": 3,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": [
+        "jumps/wide",
+        "expression/progression",
+        "style/freeform",
+        "expression/difficulty spike",
+        "skillset/jumps",
+        "streams/bursts",
+        "sliders/high sv",
+        "expression/conceptual",
+        "sliders/complex sv",
+        "jumps/sharp"
+      ]
     },
     "2348869": {
       "id": 2348869,
@@ -285,7 +314,8 @@
       "count_sliders": 290,
       "count_spinners": 0,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": []
     },
     "129891": {
       "id": 129891,
@@ -309,7 +339,8 @@
       "count_sliders": 335,
       "count_spinners": 2,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": []
     },
     "5119288": {
       "id": 5119288,
@@ -333,7 +364,19 @@
       "count_sliders": 182,
       "count_spinners": 1,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": [
+        "skillset/streams",
+        "streams/flow aim",
+        "expression/simple",
+        "streams/stamina",
+        "expression/repetition",
+        "streams/spaced streams",
+        "jumps/stamina",
+        "streams/bursts",
+        "additions/combo colours",
+        "style/clean"
+      ]
     },
     "252002": {
       "id": 252002,
@@ -357,7 +400,8 @@
       "count_sliders": 222,
       "count_spinners": 3,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": []
     },
     "774965": {
       "id": 774965,
@@ -381,7 +425,24 @@
       "count_sliders": 479,
       "count_spinners": 1,
       "ranked_date": "2016-01-01T00:00:00+00:00",
-      "tags": ""
+      "tags": "",
+      "related_tags": [
+        "skillset/jumps",
+        "streams/bursts",
+        "expression/simple",
+        "style/clean",
+        "jumps/cross-screen",
+        "style/symmetrical",
+        "tech/aim control",
+        "expression/difficulty spike",
+        "jumps/back and forth",
+        "jumps/sharp",
+        "expression/progression",
+        "jumps/wide",
+        "additions/keysounds",
+        "additions/custom skin",
+        "additions/combo colours"
+      ]
     }
   },
   "scores": [

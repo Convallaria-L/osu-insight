@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import html
 import json
 import re
@@ -32,6 +33,8 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import httpx
@@ -41,10 +44,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.analysis.pipeline import analyze, tag_statistics  # noqa: E402
 from app.bridge import bridge_command  # noqa: E402
 from app.config import ROOT, settings  # noqa: E402
-from app.ingest import Bundle  # noqa: E402
-from app.osu.map_cache import resolve_maps  # noqa: E402
+from app.ingest import Bundle, fetch_tags  # noqa: E402
+from app.local_progress import ImportProgress  # noqa: E402
+from app.osu.client import OsuClient  # noqa: E402
+from app.osu.map_cache import cached_map, resolve_maps  # noqa: E402
 from app.osu.mods import canonical  # noqa: E402
-from app.osu.related_tags import extract_tags, load_cache, save_cache, tags_for  # noqa: E402
+from app.osu.related_tags import load_cache  # noqa: E402
 from app.osu.stable_db import (  # noqa: E402
     default_stable_dir,
     load_stable,
@@ -55,7 +60,6 @@ from app.osu.stable_db import (  # noqa: E402
 )
 from app.setup import lazer_realm_path  # noqa: E402
 
-MAP_CACHE = ROOT / "data" / "lazer_maps"
 OFFLINE_MAPS = ROOT / "data" / "offline_maps"
 OUT_OFFICIAL = ROOT / "data" / "local_official.json"
 OUT_ALL = ROOT / "data" / "local_all.json"
@@ -78,8 +82,7 @@ DEFAULT_RATES = {"DT": 1.5, "NC": 1.5, "HT": 0.75}
 RANKED_STATUSES = {"Ranked", "Approved"}
 
 
-def copy_realm(source: Path) -> Path:
-    target = Path(tempfile.gettempdir()) / "osu-client-copy.realm"
+def copy_realm(source: Path, target: Path) -> Path:
     for attempt in range(1, 4):
         try:
             shutil.copy2(source, target)
@@ -190,6 +193,12 @@ def play_index(records: list[dict]) -> list[dict]:
 
 
 def read_osu(path: Path) -> dict:
+    # Per-score metadata (stars, mods, IDs) is added by the caller.
+    return _read_osu(path).copy()
+
+
+@lru_cache(maxsize=4096)
+def _read_osu(path: Path) -> dict:
     text = path.read_text(encoding="utf-8", errors="replace")
     section = ""
     metadata: dict[str, str] = {}
@@ -286,53 +295,22 @@ def build_index(refresh: bool = False) -> dict[str, str]:
     if songs.exists():
         for path in songs.rglob("*.osu"):
             try:
-                meta = read_osu(path)
-            except Exception:
+                # Only the metadata header matters. Never scan the hit object list here.
+                with path.open(encoding="utf-8-sig", errors="replace") as source:
+                    for line in source:
+                        if line.startswith("[HitObjects]"):
+                            break
+                        if line.startswith("BeatmapID:"):
+                            number = line.partition(":")[2].strip()
+                            if number.isdigit():
+                                index[str(int(number))] = str(path)
+                            break
+            except OSError:
                 continue
-            if meta.get("id"):
-                index[str(meta["id"])] = str(path)
 
     INDEX_CACHE.parent.mkdir(parents=True, exist_ok=True)
     INDEX_CACHE.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
     return index
-
-
-def resolve_map(beatmap_id: int, index: dict[str, str], *, allow_download: bool = True) -> Path | None:
-    offline = OFFLINE_MAPS / f"{beatmap_id}.osu"
-    if offline.exists() and offline.stat().st_size > 500:
-        return offline
-
-    cached = index.get(str(beatmap_id))
-    if cached and Path(cached).exists():
-        return Path(cached)
-
-    # Previously downloaded maps must be usable even with --offline.
-    download_cache = MAP_CACHE / f"{beatmap_id}.osu"
-    if download_cache.exists() and download_cache.stat().st_size > 500:
-        return download_cache
-
-    if not allow_download:
-        return None
-
-    MAP_CACHE.mkdir(parents=True, exist_ok=True)
-    target = MAP_CACHE / f"{beatmap_id}.osu"
-    if target.exists() and target.stat().st_size > 500:
-        return target
-
-    try:
-        response = httpx.get(
-            f"https://osu.ppy.sh/osu/{beatmap_id}",
-            timeout=30,
-            headers={"User-Agent": USER_AGENT},
-            follow_redirects=True,
-        )
-        response.raise_for_status()
-    except Exception:
-        return None
-    if len(response.content) < 500:
-        return None
-    target.write_bytes(response.content)
-    return target
 
 
 def mods_of(score: dict) -> list[dict]:
@@ -384,51 +362,34 @@ def stable_eligibility(status: str, online_id: int, acronyms: list[str]) -> tupl
     return True, ""
 
 
-def fetch_missing_related_tags(ids: set[int]) -> tuple[int, int]:
-    """Fetch related_tags for missing mapsets of the Top 200, if API is configured.
-
-    Returns (missing_count, unresolved_count).  The cache is shared with API
-    analyses and the manual fetch_related_tags.py script.
-    """
+def fetch_missing_related_tags(
+    ids: set[int], *, offline: bool, on_tags
+) -> tuple[dict[str, list[str]], int]:
+    """Use the online analysis client's pooled connections, throttling and tag cache."""
     cache = load_cache()
-    missing = sorted({int(item) for item in ids if item and str(int(item)) not in cache})
-    if not missing:
-        return 0, 0
-    if not settings.api_configured:
-        print(
-            f"related tags: {len(missing)} mapsets missing; API not configured, skipped",
-            flush=True,
-        )
-        return len(missing), len(missing)
-    from scripts.reconcile_api import api_get, get_token
+    missing = [mid for mid in sorted(ids) if str(mid) not in cache]
+    if offline or not settings.api_configured or not missing:
+        on_tags(cache, sorted(ids))
+        return cache, len(missing)
+
+    async def fetch():
+        client = OsuClient(settings)
+        try:
+            warnings = []
+            await fetch_tags(
+                client, {mid: {"beatmapset_id": mid} for mid in ids}, warnings, on_tags=on_tags
+            )
+            for warning in warnings:
+                print(warning, file=sys.stderr)
+        finally:
+            await client.close()
 
     try:
-        token = get_token(settings.osu_client_id, settings.osu_client_secret)
-    except Exception as exc:  # noqa: BLE001
-        print(f"related tags: token failed: {exc}", file=sys.stderr)
-        return len(missing), len(missing)
-    errors = 0
-    for index, beatmapset_id in enumerate(missing, 1):
-        try:
-            cache[str(beatmapset_id)] = extract_tags(
-                api_get(token, f"/beatmapsets/{beatmapset_id}")
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors += 1
-            if errors <= 5:
-                print(
-                    f"related tags [{index}/{len(missing)}] {beatmapset_id}: ERROR {exc}",
-                    file=sys.stderr,
-                )
-        if index % 10 == 0 or index == len(missing):
-            save_cache(cache)
-        print(
-            f"related tags [{index}/{len(missing)}] {beatmapset_id}",
-            flush=True,
-        )
-        if index < len(missing):
-            time.sleep(1.05)
-    return len(missing), errors
+        asyncio.run(fetch())
+    except Exception as exc:
+        print(f"WARNING: related tags unavailable ({type(exc).__name__})", file=sys.stderr)
+    cache = load_cache()
+    return cache, sum(str(mid) not in cache for mid in ids)
 
 
 def refresh_tag_fields(result: dict, cache: dict[str, list[str]]) -> None:
@@ -683,6 +644,7 @@ def import_stable_records(
     )
 
     records: list[dict] = []
+    tag_cache = load_cache()
     for i, item in enumerate(prepared):
         if i >= len(results):
             break
@@ -695,7 +657,7 @@ def import_stable_records(
         meta["id"] = bm_id
         set_id = int(meta_info.get("beatmapset_id") or 0)
         meta["beatmapset_id"] = set_id if set_id > 0 else None
-        meta["related_tags"] = tags_for(meta.get("beatmapset_id"))
+        meta["related_tags"] = tag_cache.get(str(meta.get("beatmapset_id")), [])
         meta["star_rating"] = result.get("stars") or 0
         meta["max_combo"] = int(result.get("max_combo") or 0)
         acc = score_accuracy(
@@ -751,7 +713,24 @@ def import_stable_records(
     return records, info
 
 
-def main() -> int:
+@contextmanager
+def realm_scores(realm: Path):
+    """Read a private copy exactly once per scan, even for multiple accounts."""
+    if not realm.is_file():
+        raise RuntimeError(f"client.realm not found: {realm}")
+    with tempfile.TemporaryDirectory(prefix="osu-insight-realm-", ignore_cleanup_errors=True) as temp:
+        copy = copy_realm(realm, Path(temp) / "client.realm")
+        dump = run_bridge(["--realm", str(copy)])
+        scores = dump.get("scores") or []
+        if not scores:
+            raise RuntimeError(
+                "client.realm returned 0 scores. Check the lazer version, Realm schema "
+                "and official engine, or try again after closing osu!lazer."
+            )
+        yield copy, scores
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", help="username or numeric user id")
     parser.add_argument("--list-players", action="store_true")
@@ -778,33 +757,23 @@ def main() -> int:
         default=None,
         help="osu!stable folder (default %%LOCALAPPDATA%%\\osu!)",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main() -> int:
+    args = parse_args()
     realm = args.realm or lazer_realm_path()
-    if not realm.exists():
-        print(f"ERROR: client.realm not found: {realm}", file=sys.stderr)
-        return 2
-
-    print(f"realm: {realm}")
     try:
-        copy = copy_realm(realm)
-    except Exception as exc:  # noqa: BLE001
+        with realm_scores(realm) as (copy, scores):
+            return import_player(args, realm, copy, scores, ImportProgress())
+    except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    print(f"copy:  {copy}")
 
-    dump = run_bridge(["--realm", str(copy)])
-    all_scores = dump.get("scores") or []
-    if not all_scores:
-        print(
-            "ERROR: client.realm returned 0 scores. The installed lazer Realm schema "
-            "is likely newer than the bundled ppy.osu.Game (2026.1204.0), or the "
-            "Realm is unreadable. Update the bridge packages / try again after closing osu!lazer.",
-            file=sys.stderr,
-        )
-        return 2
+
+def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> int:
     players = player_table(all_scores)
-    print(f"local scores: {dump.get('total', len(all_scores))}; players: {len(players)}")
+    print(f"local scores: {len(all_scores)}; players: {len(players)}")
 
     if args.list_players:
         lines = []
@@ -825,8 +794,6 @@ def main() -> int:
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-
-    export_local_maps(copy, realm.parent)
 
     print(f"player: {username} ({user_id}), {len(player_scores)} scores")
 
@@ -863,22 +830,49 @@ def main() -> int:
     official_count = sum(1 for score in selected if eligibility(score)[0])
     print(f"candidates: {len(candidates)}; selected: {len(selected)}; officially eligible: {official_count}")
 
-    index = build_index(refresh=args.refresh_index)
-    print(f"beatmap index: {len(index)} maps")
-
-    if not args.offline:
-        prefetch = resolve_maps(
-            [int(score["beatmap_id"]) for score in selected], index=index
+    if progress.path and progress.index == 0:
+        # Show pp already stored by lazer while the official engine recomputes it.
+        pool = eligible_candidates if progress.mode == "official" else selected
+        raw = {}
+        for score in sorted(pool, key=lambda s: s.get("pp") or 0, reverse=True):
+            bid = int(score["beatmap_id"])
+            if bid in raw or (score.get("pp") or 0) <= 0:
+                continue
+            raw[bid] = {
+                "position": len(raw) + 1, "beatmap_id": bid,
+                "title": score.get("beatmap") or f"#{bid}", "platform": "lazer",
+                "mods": canonical(mods_of(score)).display_str,
+                "pp": score.get("pp"), "acc": score.get("accuracy"),
+            }
+            if len(raw) == 200:
+                break
+        progress.profile(
+            {"user": {"id": user_id, "username": username, "play_count": len(player_scores)},
+             "top_plays": list(raw.values())},
+            0.03, "正在整理本地谱面…", raw_local=True,
         )
-        print(f"maps prefetched: {len(prefetch)} / {len(selected)}")
+    export_local_maps(copy, realm.parent)
+    map_ids = {int(score["beatmap_id"]) for score in selected}
+    index = {}
+    if args.refresh_index or any(not cached_map(bid) for bid in map_ids):
+        index = build_index(refresh=args.refresh_index)
+
+    def maps_done(done, total):
+        if done in (0, total) or done % max(5, total // 50) == 0:
+            progress.report(0.07 + 0.25 * done / max(1, total), f"准备谱面 {done}/{total}")
+
+    with httpx.Client() as http:
+        resolved = resolve_maps(
+            map_ids, index=index, allow_download=not args.offline,
+            client=http, progress=maps_done,
+        )
+    print(f"maps resolved: {len(resolved)} / {len(map_ids)}")
 
     bridge_input = {"scores": []}
     selected_meta: list[tuple[dict, Path, bool, str]] = []
 
     for score in selected:
-        beatmap_path = resolve_map(
-            int(score["beatmap_id"]), index, allow_download=not args.offline
-        )
+        beatmap_path = resolved.get(int(score["beatmap_id"]))
         if not beatmap_path:
             continue
         stats = json.loads(score.get("statistics_json") or "{}")
@@ -906,6 +900,7 @@ def main() -> int:
     input_path.write_text(json.dumps(bridge_input, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"bridge input: {input_path} ({input_path.stat().st_size} bytes)")
 
+    progress.report(0.34, f"计算官方 pp 分量 {len(selected_meta)} 条")
     print("running official engine (this may take a while)...")
     output = run_bridge([str(input_path)])
     results = output.get("results") or []
@@ -916,6 +911,7 @@ def main() -> int:
 
     records: list[dict] = []
     errors = 0
+    tag_cache = load_cache()
 
     for i, (score, beatmap_path, eligible, reason) in enumerate(selected_meta):
         if i >= len(results):
@@ -928,7 +924,7 @@ def main() -> int:
         beatmap_id = int(score["beatmap_id"])
         meta = read_osu(beatmap_path)
         meta["id"] = beatmap_id
-        meta["related_tags"] = tags_for(meta.get("beatmapset_id"))
+        meta["related_tags"] = tag_cache.get(str(meta.get("beatmapset_id")), [])
         meta["star_rating"] = result.get("stars") or 0
         meta["max_combo"] = int(result.get("max_combo") or 0)
 
@@ -977,6 +973,7 @@ def main() -> int:
             }
         )
 
+    progress.report(0.51, "正在合并 stable 成绩…")
     # Merge osu!stable local scores (scores.db + osu!.db) for the same username.
     try:
         stable_records, stable_info = import_stable_records(
@@ -1008,6 +1005,7 @@ def main() -> int:
         print("ERROR: no pp results", file=sys.stderr)
         return 2
 
+    progress.report(0.61, "正在生成本地分析…")
     official_records = [record for record in records if record["pp_eligible"]]
     excluded_reasons = Counter(record["exclude_reason"] for record in records if not record["pp_eligible"])
 
@@ -1114,8 +1112,20 @@ def main() -> int:
         for play in result.get("top_plays") or []:
             if play.get("beatmapset_id"):
                 tag_mapsets.add(int(play["beatmapset_id"]))
-    _tag_missing, tag_unresolved = fetch_missing_related_tags(tag_mapsets)
-    tag_cache = load_cache()
+    visible = all_result if progress.mode == "all" else official_result
+
+    def tag_update(cache, sets):
+        refresh_tag_fields(visible, cache)
+        done = sum(str(mid) in cache for mid in sets)
+        progress.profile(
+            visible, 0.65 + 0.25 * done / max(1, len(sets)),
+            f"补全谱面标签 {done}/{len(sets)}", tags_done=done, tags_total=len(sets),
+        )
+
+    progress.profile(visible, 0.65, "正在读取标签…")
+    tag_cache, tag_unresolved = fetch_missing_related_tags(
+        tag_mapsets, offline=args.offline, on_tags=tag_update
+    )
     for result in (official_result, all_result):
         refresh_tag_fields(result, tag_cache)
         if tag_unresolved:
@@ -1125,6 +1135,7 @@ def main() -> int:
             )
 
     if not args.no_reconcile:
+        progress.report(0.91, "正在核对公开成绩…")
         cache: dict[str, float | None] = {}
         if PUBLIC_CACHE.exists():
             try:
@@ -1132,17 +1143,22 @@ def main() -> int:
             except json.JSONDecodeError:
                 cache = {}
 
-        checked = 0
+        checked = requested = 0
         for play in official_result["top_plays"][:8]:
             score_id = play.get("score_id")
             if not score_id or score_id <= 0:
                 continue
+            if str(score_id) not in cache:
+                if args.offline:
+                    continue
+                if requested:
+                    time.sleep(1.05)
+                requested += 1
             official = fetch_public_pp(int(score_id), cache)
             if official is not None:
                 play["api_pp"] = official
                 play["pp_delta"] = round(play["engine_pp"] - official, 2)
                 checked += 1
-            time.sleep(1.05)
 
         by_id = {play["score_id"]: play for play in official_result["top_plays"]}
         for play in all_result["top_plays"]:
@@ -1155,6 +1171,7 @@ def main() -> int:
         all_result["meta"]["public_pp_checked"] = checked
         PUBLIC_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    progress.report(0.98, "正在保存本地结果…")
     OUT_OFFICIAL.write_text(json.dumps(official_result, ensure_ascii=False, indent=2), encoding="utf-8")
     OUT_ALL.write_text(json.dumps(all_result, ensure_ascii=False, indent=2), encoding="utf-8")
     OUT_DEFAULT.write_text(json.dumps(official_result, ensure_ascii=False, indent=2), encoding="utf-8")

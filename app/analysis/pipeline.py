@@ -68,7 +68,7 @@ def tag_statistics(rows: list[dict[str, Any]]) -> tuple[int, int, list[dict[str,
                 "count": count,
                 "share": round(count / total_maps, 3),
             }
-            for tag, count in counts.most_common(10)
+            for tag, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
         ]
         if total_maps
         else []

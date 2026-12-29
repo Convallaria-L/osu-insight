@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from desktop import theme, widgets
+from app.config import save_settings
+from desktop import i18n, theme, widgets
 from desktop.i18n import t as tr
 from desktop.i18n import t_dynamic
 
@@ -29,12 +30,20 @@ class SetupDialog(QDialog):
         self.api = api
         self.local_busy = local_busy
         self._busy = False
-        self.setWindowTitle(tr("设置"))
         self.setModal(True)
         self.setMinimumSize(580, 370)
         self.resize(740, min(575, self.screen().availableGeometry().height() - 60))
 
-        shell = QVBoxLayout(self)
+        self.container = QVBoxLayout(self)
+        self.container.setContentsMargins(0, 0, 0, 0)
+        self._create_content(local_first)
+
+    def _create_content(self, local_first):
+        api = self.api
+        self.setWindowTitle(tr("设置"))
+        panel = QWidget(self)
+        self.container.addWidget(panel)
+        shell = QVBoxLayout(panel)
         shell.setContentsMargins(18, 16, 18, 16)
         shell.setSpacing(10)
         scroll = QScrollArea()
@@ -46,6 +55,24 @@ class SetupDialog(QDialog):
         outer.setSpacing(10)
         scroll.setWidget(content)
         shell.addWidget(scroll, 1)
+        language_row = QHBoxLayout()
+        language_title = widgets.label("界面语言", role="cardTitle")
+        language_row.addWidget(language_title)
+        language_row.addStretch()
+        self.language = widgets.MenuPicker()
+        self.language.setMinimumWidth(200)
+        self.language.setAccessibleName(tr("界面语言"))
+        language_title.setBuddy(self.language)
+        for code, name in i18n.LANGUAGES:
+            if code == "system":
+                name = tr("跟随系统") + " · " + i18n.language_name(i18n.resolve_language(code))
+            self.language.addItem(name, code)
+        self.language.setCurrentIndex(max(0, self.language.findData(
+            getattr(api.settings, "language", "zh_CN"))))
+        self.language.currentIndexChanged.connect(self._language_changed)
+        language_row.addWidget(self.language)
+        outer.addLayout(language_row)
+        outer.addWidget(self._divider())
         top = QHBoxLayout()
         top.addWidget(widgets.label("在线玩家搜索", role="cardTitle"))
         top.addStretch(1)
@@ -157,12 +184,37 @@ class SetupDialog(QDialog):
             actions.addWidget(button)
         shell.addLayout(actions)
 
-        self._task = widgets.BackgroundTask(self)
+        self._task = widgets.BackgroundTask(panel)
         self._task.done.connect(self._on_bound)
         self._task.failed.connect(self._on_failed)
         self.refresh_status()
         widgets.localize_buttons(self)
         self._show_credentials(not local_first and not api.api_configured)
+
+    def _language_changed(self, index: int) -> None:
+        if self._busy or index < 0:
+            return
+        code = self.language.itemData(index)
+        try:
+            save_settings(self.api.settings, language=code)
+        except OSError as exc:
+            self._show_message(str(exc), error=True)
+            self.language.blockSignals(True)
+            self.language.setCurrentIndex(self.language.findData(self.api.settings.language))
+            self.language.blockSignals(False)
+            return
+        i18n.set_language(code)
+        expanded = not self.api_form.isHidden()
+        draft = (self.client_id.text(), self.client_secret.text())
+        self.client_secret.clear()
+        old = self.container.takeAt(0).widget()
+        old.hide()
+        old.deleteLater()
+        self._create_content(not expanded)
+        self._show_credentials(expanded)
+        self.client_id.setText(draft[0])
+        self.client_secret.setText(draft[1])
+        self.language.setFocus()
 
     @staticmethod
     def _divider() -> QFrame:
@@ -270,6 +322,7 @@ class SetupDialog(QDialog):
         self.save_button.setText(tr("验证中…") if busy else tr("保存并测试"))
         for item in (
             self.api_toggle,
+            self.language,
             self.client_id,
             self.client_secret,
             self.skip_button,

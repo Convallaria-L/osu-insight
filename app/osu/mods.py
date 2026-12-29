@@ -55,7 +55,7 @@ MOD_BITS: dict[str, int] = {
 
 ALIASES = {"NC": "DT", "PF": "SD"}
 DEFAULT_RATES = {"DT": 1.5, "HT": 0.75}
-KNOWN = set(MOD_BITS) | set(ALIASES) | {"CL", "NM"}
+KNOWN = set(MOD_BITS) | set(ALIASES) | {"CL", "NM", "SV2", "10K"}
 
 # Human-facing order: HD first, then HR/EZ, then rate mods, then the rest.
 DISPLAY_ORDER = {

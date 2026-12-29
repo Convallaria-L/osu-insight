@@ -106,6 +106,7 @@ def selftest(out_dir: str) -> int:
     from app.local_api import LocalApi
     from desktop.main_window import MainWindow
     from desktop.mod_dialog import ModFilterDialog
+    from desktop.navigation import AnalysisTask
     from desktop.setup_dialog import SetupDialog
 
     out = Path(out_dir)
@@ -113,7 +114,7 @@ def selftest(out_dir: str) -> int:
     app = create_application(["osu-insight-selftest"])
 
     def capture(widget, name: str) -> None:
-        _pump(app, 120)
+        _pump(app, 340 if name in ("home", "live") else 120)
         if not widget.grab().save(str(out / f"{name}.png")):
             raise OSError(f"Could not save {name}.png")
 
@@ -157,6 +158,8 @@ def selftest(out_dir: str) -> int:
             window.comparison.buttons["peers"].click()
             check_comparison(100)
             window.comparison.units["pp"].click()
+            window._jump("mods")
+            capture(window, "mods")
             window._find_map()
             capture(window, "top")
 
@@ -179,6 +182,21 @@ def selftest(out_dir: str) -> int:
             window._jump("filter")
             capture(window, "filter")
 
+            # Exercise the loading layout with the same offline example. No request
+            # is sent, and this synthetic preview never becomes a job or history row.
+            from app.live import compact_profile
+
+            example = compact_profile(window.data, cached=False)
+            example["user"].update(avatar_url=None, cover_url=None)
+            sets = {p["beatmapset_id"] for p in example["top_plays"] if p["beatmapset_id"]}
+            example.update(revision=1, tags_total=len(sets), tags_done=max(0, len(sets) - 1))
+            task = AnalysisTask(
+                "preview", "demo", "正在分析玩家…", "demo_player", lambda _: window.data, lambda: None,
+                job={"status": "running", "message": "正在补全谱面标签", "progress": 0.75,
+                     "preview": example},
+            )
+            window._show_progress(task)
+            capture(window, "live")
             players = api.local_players()
             if players:
                 player_id = players[0].get("id")

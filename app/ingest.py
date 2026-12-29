@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from app.db import Database
 from app.osu.client import OsuClient
@@ -118,6 +119,82 @@ async def fetch_missing_attributes(
         )
 
 
+async def fetch_tags(
+    client: OsuClient,
+    beatmaps: dict[int, dict[str, Any]],
+    warnings: list[str],
+    *,
+    progress: Progress | None = None,
+    on_tags: Callable[[dict[str, list[str]], list[int]], None] | None = None,
+) -> None:
+    report = progress or (lambda *_: None)
+    # related_tags are not included in score/beatmap payloads and are cached
+    # separately.  Fetch any missing mapsets so API analyses don't silently
+    # under-count tagged (or untagged) maps.  Successful empty results are also
+    # cached to avoid re-fetching mapsets that genuinely have no tags.
+    tag_cache = load_cache()
+    mapsets = sorted(
+        {
+            int(beatmap["beatmapset_id"])
+            for beatmap in beatmaps.values()
+            if beatmap.get("beatmapset_id")
+        }
+    )
+    missing_mapsets = [mid for mid in mapsets if str(mid) not in tag_cache]
+    def report_tags() -> None:
+        if on_tags:
+            on_tags(tag_cache, mapsets)
+
+    report_tags()
+    tag_errors = 0
+    if missing_mapsets:
+        report(0.18, f"补全谱面标签（{len(missing_mapsets)} 个谱面集）…")
+        # Use the client's 60/min limiter with a few concurrent requests so the
+        # 1-second spacing is actually utilized instead of waiting for each
+        # response serially.  The limiter still keeps us within API limits.
+        semaphore = asyncio.Semaphore(4)
+
+        async def fetch_one(beatmapset_id: int) -> tuple[int, list[str] | None, str]:
+            async with semaphore:
+                try:
+                    data = await client.get_beatmapset(beatmapset_id)
+                    return beatmapset_id, extract_tags(data), ""
+                except Exception as exc:  # noqa: BLE001 - keep the analysis running
+                    return beatmapset_id, None, str(exc)
+
+        tasks = [asyncio.create_task(fetch_one(mid)) for mid in missing_mapsets]
+        try:
+            for index, task in enumerate(asyncio.as_completed(tasks), 1):
+                beatmapset_id, tags, error = await task
+                if tags is None:
+                    tag_errors += 1
+                    if tag_errors <= 3:
+                        warnings.append(
+                            f"谱面集 {beatmapset_id} 的 related_tags 获取失败：{error}"
+                        )
+                else:
+                    tag_cache[str(beatmapset_id)] = tags
+                if index % 10 == 0 or index == len(missing_mapsets):
+                    save_cache(tag_cache)
+                if index == 1 or index % 5 == 0 or index == len(missing_mapsets):
+                    report_tags()
+                report(
+                    0.18 + 0.06 * index / len(missing_mapsets),
+                    f"补全谱面标签 {index}/{len(missing_mapsets)}",
+                )
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if tag_errors > 3:
+            warnings.append(
+                f"共 {tag_errors} 个谱面集的 related_tags 获取失败，下次分析会重试。"
+            )
+    for beatmap in beatmaps.values():
+        beatmap["related_tags"] = tag_cache.get(str(beatmap.get("beatmapset_id")), [])
+
+
 async def fetch_bundle(
     client: OsuClient,
     db: Database,
@@ -126,6 +203,9 @@ async def fetch_bundle(
     engine_version: str,
     progress: Progress | None = None,
     fetch_attributes: bool = True,
+    defer_tags: bool = False,
+    on_user: Callable[[dict], None] | None = None,
+    on_scores: Callable[[list[dict]], None] | None = None,
 ) -> Bundle:
     def report(pct: float, message: str) -> None:
         if progress:
@@ -139,8 +219,13 @@ async def fetch_bundle(
     if not user["id"]:
         raise ValueError("无法解析玩家 id")
 
-    report(0.08, "读取成绩（best 最多 200，不含 recent）")
-    raw_scores = await client.get_scores_extended(user["id"], best_pages=2, recent_limit=0)
+    if on_user:
+        on_user(user)
+
+    report(0.08, "正在读取最佳成绩…")
+    raw_scores = await client.get_scores_extended(
+        user["id"], best_pages=2, recent_limit=0, on_page=on_scores
+    )
     scores: list[dict[str, Any]] = []
     for raw in raw_scores:
         if not raw.get("beatmap"):
@@ -172,71 +257,25 @@ async def fetch_bundle(
             parsed = parse_beatmap(raw)
             if parsed.get("id"):
                 beatmaps[int(parsed["id"])] = parsed
-                db.upsert_beatmap(parsed)
 
     # fall back to the beatmap embedded in each score
     for score in scores:
         bid = int(score["beatmap_id"])
         if bid not in beatmaps:
-            embedded = parse_beatmap(score.get("beatmap") or {})
+            embedded = parse_beatmap({
+                **(score.get("beatmap") or {}),
+                "beatmapset": score.get("beatmapset") or {},
+            })
             if embedded.get("id"):
                 beatmaps[bid] = embedded
-                db.upsert_beatmap(embedded)
             else:
                 warnings.append(f"谱面 {bid} 的元数据缺失。")
 
-    # related_tags are not included in score/beatmap payloads and are cached
-    # separately.  Fetch any missing mapsets so API analyses don't silently
-    # under-count tagged (or untagged) maps.  Successful empty results are also
-    # cached to avoid re-fetching mapsets that genuinely have no tags.
-    tag_cache = load_cache()
-    mapsets = sorted(
-        {
-            int(beatmap["beatmapset_id"])
-            for beatmap in beatmaps.values()
-            if beatmap.get("beatmapset_id")
-        }
-    )
-    missing_mapsets = [mid for mid in mapsets if str(mid) not in tag_cache]
-    tag_errors = 0
-    if missing_mapsets:
-        report(0.18, f"补全谱面标签（{len(missing_mapsets)} 个谱面集）…")
-        # Use the client's 60/min limiter with a few concurrent requests so the
-        # 1-second spacing is actually utilized instead of waiting for each
-        # response serially.  The limiter still keeps us within API limits.
-        semaphore = asyncio.Semaphore(4)
-
-        async def fetch_one(beatmapset_id: int) -> tuple[int, list[str] | None, str]:
-            async with semaphore:
-                try:
-                    data = await client.get_beatmapset(beatmapset_id)
-                    return beatmapset_id, extract_tags(data), ""
-                except Exception as exc:  # noqa: BLE001 - keep the analysis running
-                    return beatmapset_id, None, str(exc)
-
-        tasks = [asyncio.create_task(fetch_one(mid)) for mid in missing_mapsets]
-        for index, task in enumerate(asyncio.as_completed(tasks), 1):
-            beatmapset_id, tags, error = await task
-            if tags is None:
-                tag_errors += 1
-                if tag_errors <= 3:
-                    warnings.append(
-                        f"谱面集 {beatmapset_id} 的 related_tags 获取失败：{error}"
-                    )
-            else:
-                tag_cache[str(beatmapset_id)] = tags
-            if index % 10 == 0 or index == len(missing_mapsets):
-                save_cache(tag_cache)
-            report(
-                0.18 + 0.06 * index / len(missing_mapsets),
-                f"补全谱面标签 {index}/{len(missing_mapsets)}",
-            )
-        if tag_errors > 3:
-            warnings.append(
-                f"共 {tag_errors} 个谱面集的 related_tags 获取失败，下次分析会重试。"
-            )
-    for beatmap in beatmaps.values():
-        beatmap["related_tags"] = tag_cache.get(str(beatmap.get("beatmapset_id")), [])
+    # Commit each group once. A per-row commit leaves the browser's event
+    # loop unresponsive while a 200-score profile writes hundreds of rows.
+    await asyncio.to_thread(db.upsert_beatmaps, beatmaps.values())
+    if not defer_tags:
+        await fetch_tags(client, beatmaps, warnings, progress=progress)
 
     attributes: dict[tuple[int, str], dict[str, Any]] = {}
     if fetch_attributes:
@@ -284,8 +323,7 @@ async def fetch_bundle(
     report(0.97, "写入数据库")
     db.upsert_user(user)
     db.add_snapshot(user)
-    for score in scores:
-        db.upsert_score(score)
+    await asyncio.to_thread(db.upsert_scores, scores)
 
     report(1.0, "完成")
     return Bundle(

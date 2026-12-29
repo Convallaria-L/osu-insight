@@ -22,6 +22,7 @@ from app.config import Settings
 from app.db import Database
 from app.demo import load_demo_bundle
 from app.osu.auth import OsuNotFound
+from app.osu.peer_search import PeerSearch, ranking_pages
 
 
 def record(uid, username, total, *, share=0.4, sample=200, mode="official", local=False, rank=0):
@@ -241,12 +242,9 @@ def test_fetch_minimal_reference_reuse_and_no_overwrite(db, monkeypatch):
     assert run(db, kind="player", target="44")["members"][0]["name"] == "Online"
     assert db.latest_analysis(44) is None
     assert db.latest_analysis(1)["user"]["username"] == "Here"
-    assert comparison._ranking_pages(20000, {"country_rank": 23, "country_code": "ca"}) == (
-        [1, 2],
-        "CA",
-    )
-    assert comparison._ranking_pages(20000, {}) == ([], None)
-    assert comparison._ranking_pages(10000, {}) == ([199, 200], None)
+    assert ranking_pages(20000, {"country_rank": 23, "country_code": "ca"}) == ([1, 2, 3], "CA")
+    assert ranking_pages(20000, {}) == ([], None)
+    assert ranking_pages(10000, {}) == ([199, 200], None)
 
 
 def test_live_hundred_has_correct_positions_and_previews(db, monkeypatch):
@@ -264,7 +262,7 @@ def test_live_hundred_has_correct_positions_and_previews(db, monkeypatch):
         async def close(self):
             pass
 
-    async def calculate(client, user, epoch, stop, map_client):
+    async def calculate(client, user, epoch, stop, map_client, **kwargs):
         return record(user["id"], user["username"], user["pp"], rank=user["global_rank"])
 
     monkeypatch.setattr(comparison, "OsuClient", Client)
@@ -288,7 +286,8 @@ def test_live_hundred_has_correct_positions_and_previews(db, monkeypatch):
 def test_region_never_substitutes_country_ranks_or_similar_pp(db, monkeypatch):
     save(db, record(1, "Here", 1000, rank=12150))
     data = run(db)
-    assert data["window"] == (12100, 12200) and not data["online"]
+    assert data["window"] == (12100, 12200) and data["online"]
+    assert data["flexible"] and not data["searched"]
 
     class Client:
         async def get_performance_ranking(self, page, country):
@@ -304,17 +303,9 @@ def test_region_never_substitutes_country_ranks_or_similar_pp(db, monkeypatch):
                 )
             ]
 
-    people = asyncio.run(
-        comparison._candidates(
-            Client(),
-            summarize(record(1, "Here", 1000, rank=12150)),
-            [],
-            [1],
-            "CA",
-            threading.Event(),
-        )
-    )
-    assert {p["global_rank"] for p in people} == {12100, 12120, 12149, 12200}
+    lookup = PeerSearch(Client(), summarize(record(1, "Here", 1000, rank=12150)), threading.Event())
+    asyncio.run(lookup.page(1, "CA"))
+    assert {p["global_rank"] for p in lookup.people} == {12100, 12120, 12149, 12200, 12201}
 
 
 def test_comparison_jobs_can_be_abandoned(db):
@@ -490,7 +481,7 @@ def test_local_rank_is_opt_in_and_interrupted_group_resumes(db, monkeypatch):
         async def close(self):
             pass
 
-    async def calculate(client, player, epoch, stop, map_client):
+    async def calculate(client, player, epoch, stop, map_client, **kwargs):
         if stop.is_set():
             return None
         calls.append(player["id"])
@@ -537,3 +528,137 @@ def test_equal_skills_and_boundary_values_do_not_overcount():
         p["shares"] = dict.fromkeys(p["shares"], 1 / 3)
     data = compare(base, players, group=True)
     assert data["shares"][0]["histogram"]["start"] < data["shares"][0]["histogram"]["end"]
+
+
+def test_deep_rank_prefers_the_closest_verified_global_positions(db, monkeypatch):
+    """The HK board can contain zero exact neighbours but many useful nearby ranks."""
+    rank, local_rank = 1_030_926, 9060
+    here = record(1, "Here", 864, rank=rank)
+    here["user"].update(country_code="HK", country_rank=local_rank)
+    save(db, here)
+    pages = []
+    compared = []
+
+    class Client:
+        def __init__(self, settings):
+            pass
+
+        async def get_performance_ranking(self, page, country):
+            pages.append((page, country))
+            return [
+                {
+                    "user": {"id": 1 if pos == local_rank else pos, "username": f"P{pos}"},
+                    "country_rank": pos,
+                    "global_rank": rank + (pos - local_rank) * 128,
+                    "pp": 864,
+                }
+                for pos in range(50 * (page - 1) + 1, 50 * page + 1)
+            ]
+
+        async def close(self):
+            pass
+
+    async def calculate(client, user, *args, **kwargs):
+        compared.append(user["global_rank"])
+        return record(user["id"], user["username"], 864, rank=user["global_rank"]) | {
+            "user": user
+        }
+
+    monkeypatch.setattr(comparison, "OsuClient", Client)
+    monkeypatch.setattr(comparison, "bridge_available", lambda: True)
+    monkeypatch.setattr(comparison, "_calculate", calculate)
+    result = run(db, online=True)
+    assert pages == [(181, "HK"), (182, "HK"), (183, "HK")]
+    assert result["searched"] and result["expanded"]
+    assert result["exact_count"] == 0 and result["count"] == 100
+    assert result["sample_regions"] == ["HK"] and result["discovered"] > 100
+    assert result["window"] == (rank - 50 * 128, rank + 50 * 128)
+    expected = [rank + i * sign * 128 for i in range(1, 51) for sign in (-1, 1)]
+    assert compared == expected
+    assert run(db)["expanded"]
+
+
+def test_other_regional_boards_probe_is_bounded_and_not_an_estimate():
+    from app.osu.peer_search import EXTRA_BOARDS, REQUESTS_PER_BOARD
+
+    rank = 1_030_926
+    calls = []
+
+    class Client:
+        async def get_country_ranking(self):
+            return [
+                {"code": code, "active_users": size}
+                for code, size in [("HK", 13000), ("GB", 950_000), ("NZ", 16000), ("?", 1500)]
+            ]
+
+        async def get_performance_ranking(self, page, country):
+            assert 1 <= page <= 200
+            calls.append((page, country))
+            return [
+                {
+                    "user": {"id": pos + 10, "username": f"P{pos}"},
+                    # Two countries returning the same players must not double count them.
+                    "country_rank": pos,
+                    "global_rank": rank + (pos - 6000) * 240 if pos % 11 else None,
+                }
+                for pos in range(50 * (page - 1) + 1, 50 * page + 1)
+            ]
+
+    base = summarize(record(1, "Here", 1000, rank=rank))
+    search = PeerSearch(Client(), base, threading.Event())
+    assert ranking_pages(rank, {"country_code": "CN", "country_rank": 80_000}) == ([], None)
+    people = asyncio.run(search.find([], None))
+    assert 3 <= len(people) <= 84
+    assert len(set(calls)) == len(calls) <= EXTRA_BOARDS * REQUESTS_PER_BOARD
+    assert len({p["id"] for p in people}) == len(people)
+    assert all(0 < abs(p["global_rank"] - rank) <= rank // 100 for p in people)
+
+
+def test_quick_distribution_uses_equal_top20_and_never_saves_partial_peers(db, monkeypatch):
+    def plays():
+        return [{"beatmap_id": i, "pp": 300 - i, "pp_aim": 25, "pp_speed": 10,
+                 "pp_reading": 5, "pp_accuracy": 1} for i in range(1, 41)]
+
+    save(db, {**record(1, "Here", 900, sample=40), "top_plays": plays()})
+    seen, lookups, batches = [], [], []
+
+    class Client:
+        def __init__(self, settings):
+            pass
+
+        async def get_performance_ranking(self, page, country):
+            return [
+                {"user": {"id": i, "username": f"P{i}"}, "global_rank": i + 50}
+                for i in (2, 3, 4)
+            ] if page == 2 else []
+
+        async def close(self):
+            pass
+
+    async def read(client, player):
+        lookups.append(player["id"])
+        return plays()
+
+    def enrich(bundle, **kwargs):
+        batches.append(len(bundle.scores))
+        kwargs["map_progress"](len(bundle.scores), len(bundle.scores))
+
+    def notify(stage, i, n, data=None):
+        if stage == "calculate" and i == 1 and data:
+            assert not comparison._pool(db, summarize(record(1, "Here", 900)))
+            seen.append(data)
+
+    monkeypatch.setattr(comparison, "OsuClient", Client)
+    monkeypatch.setattr(comparison, "bridge_available", lambda: True)
+    monkeypatch.setattr(comparison, "_best_plays", read)
+    monkeypatch.setattr(comparison, "enrich_bundle_pp_components", enrich)
+    req = ComparisonRequest(source="api", player="1", kind="peers", online=True)
+    conf = Settings(_env_file=None, osu_client_id="test", osu_client_secret="test")
+    result = asyncio.run(comparison_result(db, conf, req, threading.Event(), notify))
+    assert lookups == [2, 3, 4]
+    assert batches == [20, 20, 20, 40, 40, 40]
+    assert seen[0]["preview_size"] == 20 and seen[0]["base"]["sample"] == 20
+    assert all(p["sample"] == 20 for p in seen[0]["members"])
+    assert seen[-1]["maps"] == [40, 40]
+    assert "preview_size" not in result and result["count"] == 3
+    assert all(p["sample"] == 40 for p in run(db)["members"])

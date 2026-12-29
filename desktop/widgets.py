@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -33,9 +34,23 @@ from PySide6.QtWidgets import (
 from app.config import ASSET_ROOT
 from desktop import theme
 from desktop.i18n import t as tr
+from desktop.terms import mod_parts, mod_text, tag_text
 
 ICON_DIR = ASSET_ROOT / "web" / "icons" / "mods"
 _ICON_CACHE: dict[str, QPixmap] = {}
+
+
+class MenuPicker(QComboBox):
+    """The application stylesheet suppresses Windows' default combo arrow."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(theme.MUTED), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        x, y = self.width() - 15, self.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+        p.end()
 
 
 class RankItem(QTableWidgetItem):
@@ -193,61 +208,124 @@ def pill(text: str, kind: str = "default", *, rounded: bool = False) -> QLabel:
     return widget
 
 
-def mod_icon_pixmaps(mod_id: str, height: int = 16) -> list[QPixmap]:
-    acronyms = ["DT", "NC"] if str(mod_id) == "DT(NC)" else [str(mod_id)]
-    pixmaps: list[QPixmap] = []
-    for acronym in acronyms:
-        pixmap = _ICON_CACHE.get(acronym)
-        if pixmap is None:
-            path = ICON_DIR / f"{acronym}.png"
-            pixmap = QPixmap(str(path)) if path.exists() else QPixmap()
-            _ICON_CACHE[acronym] = pixmap
-        if pixmap.isNull():
-            continue
-        pixmaps.append(
-            pixmap.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
+def _mod_pixmap(key: str) -> QPixmap:
+    # The only valid asset names are short alphanumeric acronyms.
+    if not key.isascii() or not key.isalnum() or not 2 <= len(key) <= 3:
+        return QPixmap()
+    if key not in _ICON_CACHE:
+        path = ICON_DIR / f"{key}.png"
+        _ICON_CACHE[key] = QPixmap(str(path)) if path.is_file() else QPixmap()
+    return _ICON_CACHE[key]
+
+
+def mod_boxes(mods: str, rect: QRectF, height=19):
+    parts = mod_parts(mods)
+    gap = 3
+    width = max(1.0, min(height * 10 / 7, (rect.width()-gap*(len(parts)-1)) / len(parts)))
+    h = min(height, width * 0.7)
+    for i, key in enumerate(parts):
+        yield key, QRectF(rect.x() + i * (width + gap), rect.center().y() - h/2, width, h)
+
+
+def draw_mods(p: QPainter, mods: str, rect: QRectF, height=19):
+    p.save()
+    p.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    for key, box in mod_boxes(mods, rect, height):
+        image = _mod_pixmap(key)
+        if not image.isNull():
+            p.drawPixmap(box, image, QRectF(image.rect()))
+        else:
+            p.setPen(QPen(QColor(theme.LINE), 1))
+            p.setBrush(QColor(theme.FLOOR))
+            p.drawRoundedRect(box, 5, 5)
+            p.setPen(QColor(theme.MUTED))
+            f = QFont("Segoe UI")
+            f.setPixelSize(max(7, min(11, int(box.height() * .62))))
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, key)
+    p.restore()
+
+
+def mod_hit(mods: str, box: QRectF, pos, height=19) -> str:
+    for key, rect in mod_boxes(mods, box, height):
+        if rect.contains(QPointF(pos)):
+            return mod_text(key)
+    return mod_text(mods)
+
+
+class ModDelegate(QStyledItemDelegate):
+    """Keep the searchable value in the model and paint icons only in visible cells."""
+
+    def paint(self, painter, option, index):
+        rect = QRectF(option.rect).adjusted(4, 0, -3, -1)
+        draw_mods(painter, str(index.data() or "NM"), rect)
+        painter.save()
+        painter.setPen(QColor(theme.LINE))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+        painter.restore()
+
+    def helpEvent(self, event, view, option, index):  # noqa: N802
+        if event.type() == QEvent.Type.ToolTip:
+            rect = QRectF(option.rect).adjusted(4, 0, -3, -1)
+            QToolTip.showText(event.globalPos(), mod_hit(str(index.data()), rect, event.pos()), view)
+            return True
+        return super().helpEvent(event, view, option, index)
+
+
+class ModIcons(QWidget):
+    def __init__(self, value, height):
+        super().__init__()
+        self.mods = value
+        self.icon_size = height
+        self.setAccessibleName(mod_text(value))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        n = len(mod_parts(value))
+        self.setFixedSize(math.ceil(n * (height * 10 / 7 + 3)), height + 5)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        draw_mods(p, self.mods, QRectF(self.rect()), self.icon_size)
+        p.end()
+
+    def _show(self, pos):
+        QToolTip.showText(
+            self.mapToGlobal(pos),
+            mod_hit(self.mods, QRectF(self.rect()), pos, self.icon_size),
+            self,
         )
-    return pixmaps
 
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            self._show(event.pos())
+            return True
+        return super().event(event)
 
-def mod_icon_row(mod_id: str, height: int = 16, spacing: int = 3) -> QWidget:
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(spacing)
-    for pixmap in mod_icon_pixmaps(mod_id, height):
-        icon = QLabel()
-        icon.setPixmap(pixmap)
-        layout.addWidget(icon)
-    layout.addStretch(1)
-    return widget
+    def mousePressEvent(self, event):
+        self._show(event.position().toPoint())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), mod_text(self.mods), self)
 
 
 def chip(mod_id: str, *, include: bool, prefix: str = "含") -> QWidget:
-    """Result-card chip: text + mod icons (frame so it renders in layouts)."""
     kind = "dt" if include else "off"
     text_color = theme.PINK_SOFT if include else theme.RED
     widget = QFrame()
     widget.setObjectName("chip")
-    widget.setStyleSheet(
-        "QFrame#chip { border-radius: 6px; " + pill_style(kind) + " }"
-    )
+    widget.setStyleSheet("QFrame#chip { border-radius: 6px; " + pill_style(kind) + " }")
     widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     layout = QHBoxLayout(widget)
-    layout.setContentsMargins(6, 2, 6, 2)
-    layout.setSpacing(3)
-    text = QLabel(f"{tr(prefix)} {mod_id}")
-    text.setStyleSheet(
-        f"background: transparent; border: none; font-size: 11px; font-weight: 700; color: {text_color};"
-    )
+    layout.setContentsMargins(6, 2, 4, 2)
+    layout.setSpacing(4)
+    text = QLabel(tr(prefix))
+    text.setStyleSheet(f"background:transparent; border:none; font-size:11px; color:{text_color};")
     layout.addWidget(text)
-    for acronym in (["DT", "NC"] if mod_id == "DT(NC)" else [mod_id]):
-        pixmap = mod_icon_pixmaps(acronym, 14)
-        if pixmap:
-            icon = QLabel()
-            icon.setPixmap(pixmap[0])
-            icon.setStyleSheet("background: transparent; border: none;")
-            layout.addWidget(icon)
+    layout.addWidget(ModIcons(mod_id, 16))
     return widget
 
 
@@ -375,15 +453,60 @@ class RadarChart(QWidget):
 class BarList(QWidget):
     """Horizontal share bars (mods / tags), styled like web .bar-row."""
 
-    ROW = 28
+    ROW = 30
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, mods=False) -> None:
         super().__init__(parent)
+        self.mods = mods
+        self.active = 0
         self._rows: list[tuple[str, float]] = []
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+
+    def _label(self, index, pos=None):
+        name, value = self._rows[index]
+        if self.mods:
+            text = (mod_hit(name, QRectF(0, index*self.ROW + 4, 96, self.ROW - 6), pos)
+                    if pos else mod_text(name))
+        else:
+            text = tag_text(name)[1]
+        return f"{text}\n{value:.1%}"
+
+    def _reveal(self, pos=None):
+        if not self._rows:
+            return
+        point = pos or self.rect().topLeft() + QPoint(8, (self.active+1) * self.ROW)
+        QToolTip.showText(self.mapToGlobal(point), self._label(self.active, pos), self)
+        self.update()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._rows:
+            self.active = min(max(0, event.pos().y() // self.ROW), len(self._rows) - 1)
+            self._reveal(event.pos())
+            return True
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        self.active = max(0, min(int(event.position().y()) // self.ROW, len(self._rows)-1))
+        self._reveal(event.position().toPoint())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self._reveal()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and self._rows:
+            self.active = (self.active + (1 if event.key() == Qt.Key.Key_Down else -1)) % len(self._rows)
+            self._reveal()
+            return
+        super().keyPressEvent(event)
 
     def set_rows(self, rows: list[tuple[str, float]]) -> None:
         self._rows = [(str(name), float(value or 0)) for name, value in rows]
+        self.active = 0
+        self.setAccessibleName(" · ".join(self._label(i) for i in range(len(rows))))
         self.setFixedHeight(max(28, len(self._rows) * self.ROW + 4))
         self.update()
 
@@ -399,7 +522,7 @@ class BarList(QWidget):
             painter.end()
             return
         maximum = max((value for _, value in self._rows), default=0.001) or 0.001
-        label_w, value_w = 96, 42
+        label_w, value_w = (96 if self.mods else min(200, max(125, width // 4))), 42
         track_x = label_w + 8
         track_w = max(40, width - track_x - value_w - 10)
         bar_h = 8
@@ -409,14 +532,19 @@ class BarList(QWidget):
         value_font.setPixelSize(12)
         for index, (name, share) in enumerate(self._rows):
             y = index * self.ROW + 4
-            painter.setPen(QColor(theme.MUTED))
+            if self.hasFocus() and self.active == index:
+                painter.setPen(QPen(QColor(theme.ACCENT), 1))
+                painter.setBrush(QColor(theme.HOVER_BG))
+                painter.drawRoundedRect(QRectF(0.5, y - 1, width-1, self.ROW - 4), 5, 5)
+            painter.setPen(QColor(theme.TEXT))
             painter.setFont(label_font)
-            painter.drawText(
-                QRectF(0, y, label_w, self.ROW - 6),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                name,
-            )
-            track_y = y + 9
+            box = QRectF(0, y, label_w, self.ROW - 6)
+            if self.mods:
+                draw_mods(painter, name, box)
+            else:
+                text = QFontMetrics(label_font).elidedText(tag_text(name)[0], Qt.TextElideMode.ElideRight, label_w)
+                painter.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            track_y = y + (self.ROW - 6 - bar_h) / 2
             painter.setPen(QPen(QColor(theme.TRACK_BORDER), 1))
             painter.setBrush(QColor(theme.TRACK))
             painter.drawRoundedRect(QRectF(track_x, track_y, track_w, bar_h), 4, 4)

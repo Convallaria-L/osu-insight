@@ -10,7 +10,6 @@ Run:  .venv\\Scripts\\python.exe scripts\\make_demo_bundle.py
 from __future__ import annotations
 
 import json
-import math
 import random
 import sys
 from datetime import datetime, timedelta, timezone
@@ -133,6 +132,8 @@ def rank_letter(accuracy: float, misses: int) -> str:
 
 
 def main() -> None:
+    tag_file = ROOT / "data" / "related_tags.json"
+    tags = json.loads(tag_file.read_text(encoding="utf8")) if tag_file.is_file() else {}
     beatmaps: dict[str, dict] = {}
     attributes: list[dict] = []
     scores: list[dict] = []
@@ -156,6 +157,7 @@ def main() -> None:
         beatmaps[str(map_id)] = {
             "id": map_id,
             "beatmapset_id": set_id,
+            "related_tags": tags.get(str(set_id), []),
             "mode": "osu",
             "status": "ranked",
             "artist": meta.get("Artist") or "Unknown",

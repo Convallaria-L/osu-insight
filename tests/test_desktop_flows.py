@@ -83,7 +83,7 @@ class FakeApi:
         result["user"].update(profile)
         return result
 
-    def start_local_import(self, player):
+    def start_local_import(self, player, mode):
         return self.submit(("local", player))
 
     def start_analysis(self, name, *, demo, refresh):
@@ -599,3 +599,95 @@ def test_profile_art_is_optional_and_limited_to_official_hosts(qt, tmp_path, mon
                 "https://name@a.ppy.sh/1", "file:///C:/file.png", "https://a.ppy.sh:8080/2"]:
         assert cache.load(bad).isNull()
     assert not cache.pending
+
+
+def test_loading_profile_keyboard_progress_and_completion(window, analysis, qt):
+    win = window
+    win.resize(900, 600)
+    win.api.api_configured = True
+    submit(win, "Alice")
+    task = win._active_task
+    assert not win.live.isVisible()
+    payload = {"user": {**analysis["user"], "username": "Alice"}, "revision": 1}
+    win.api.jobs["1"].update(preview=payload)
+    win._poll_job()
+    qt.processEvents()
+    assert win.live.isVisible() and win.live.pending.isVisible()
+    assert win.live.table.rowCount() == 0
+    win.api.jobs["1"]["preview"] = {**payload, "revision": 2, "top_plays": analysis["top_plays"][:4]}
+    win._poll_job()
+    QTest.qWait(50)
+    assert win.live.table.rowCount() == 4
+    assert win.live.table.horizontalScrollBar().maximum() == 0
+    assert win.live.table.item(0, 2).toolTip() and "(" in win.live.table.item(0, 2).toolTip()
+    QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+    assert win.live.search.hasFocus()
+    win.live.search.setText("quaver")
+    assert task.live_query == "quaver" and win.live.table.isRowHidden(0)
+    win._show_home()
+    win.api.jobs["1"]["preview"] = {
+        **payload, "revision": 3, "top_plays": analysis["top_plays"],
+        "skills3": analysis["skills3"], "tag_frequencies": analysis["tag_frequencies"],
+    }
+    win._poll_job()
+    assert win.stack.currentWidget() is win.home_page
+    win._open_task(task)
+    QTest.qWait(70)
+    assert win.live.search.text() == "quaver"
+    assert win.live.table.rowCount() == len(analysis["top_plays"])
+    assert win.live.tags.isVisible() and win.live.detail.text().startswith("32 /")
+    assert win.live.tags.geometry().bottom() < win.live.tags_card.height()
+    win.live.search.setFocus()
+    win.api.jobs["1"] = {"status": "done"}
+    win._poll_job()
+    QTest.qWait(80)
+    assert win.stack.currentWidget() is win.dashboard_page
+    assert win.map_search.text() == "quaver"
+    assert win.map_search.hasFocus()
+    assert not win.top_table.isRowHidden(1) and win.top_table.isRowHidden(0)
+    assert len(win.api.submitted) == 1
+
+
+def test_live_scroll_follows_map_across_reordering(window, analysis):
+    win = window
+    win.api.api_configured = True
+    submit(win, "Alice")
+    plays = [{**play, "beatmap_id": i + 120} for i, play in enumerate(analysis["top_plays"])]
+    preview = {"user": analysis["user"], "revision": 1, "top_plays": plays}
+    win.api.jobs["1"].update(preview=preview)
+    win._poll_job()
+    QTest.qWait(60)
+    win.live.table.verticalScrollBar().setValue(5)
+    assert win._active_task.live_anchor == 125
+    win.api.jobs["1"]["preview"] = {**preview, "revision": 2, "top_plays": plays[3:] + plays[:3]}
+    win._poll_job()
+    QTest.qWait(40)
+    assert win._active_task.live_anchor == 125
+    win._show_home()
+
+
+def test_language_picker_preserves_fields_and_translates_terms(window):
+    from desktop.terms import mod_parts, mod_text, tag_text
+
+    dialog = SetupDialog(window, window.api)
+    dialog.open()
+    dialog.client_id.setText("123")
+    dialog.client_secret.setText("unsaved")
+    assert mod_parts("HDDT") == ("HD", "DT")
+    assert mod_parts("DT(NC)") == ("DT", "NC")
+    assert mod_parts("SV2HD") == ("SV2", "HD")
+    assert mod_parts("V2") == ("SV2",)
+    assert tag_text("streams/bursts")[0] == "短串"
+    assert "streams/bursts" in tag_text("streams/bursts")[1]
+    assert "隐藏" in mod_text("HD")
+    for code in ("en", "zh_TW", "system", "zh_CN"):
+        dialog.language.setCurrentIndex(dialog.language.findData(code))
+        assert dialog.client_id.text() == "123" and dialog.client_secret.text() == "unsaved"
+        assert window.api.settings.language == code
+        assert i18n.current_language() == i18n.resolve_language(code)
+        if code == "en":
+            assert mod_text("HD") == "Hidden (HD)"
+            assert tag_text("streams/bursts")[0] == "streams/bursts"
+            assert i18n.t_dynamic("2/4 · 准备谱面 11/20") == "2/4 · Preparing beatmaps 11/20"
+    assert "unsaved" not in config.SETTINGS_FILE.read_text(encoding="utf8")
+    dialog.reject()

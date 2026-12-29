@@ -67,6 +67,7 @@ def site(tmp_path, monkeypatch, browser):
     payload = analyze(load_demo_bundle(), engine_version="demo", algorithm_epoch="test", demo=True)
     submitted = []
     waiting = threading.Event()
+    next_page = threading.Event()
     real_analysis = jobs.analyze_process
 
     async def verify(client_id, client_secret):
@@ -78,6 +79,17 @@ def site(tmp_path, monkeypatch, browser):
             return await real_analysis(db, settings, job_id, username, demo)
         if username == "Alice":
             db.update_job(job_id, status="running", progress=0.25, message="Alice")
+            header = {**payload["user"], "username": username, "id": 42}
+            db.publish_preview(job_id, {"user": header, "top_plays": payload["top_plays"][:4]})
+            while not (waiting.is_set() or next_page.is_set()):
+                await asyncio.sleep(0.02)
+            db.publish_preview(job_id, {
+                "user": header,
+                "top_plays": payload["top_plays"],
+                "skills3": payload["skills3"],
+                "tag_frequencies": payload["tag_frequencies"],
+                "tags_done": 6, "tags_total": 8,
+            })
             while not waiting.is_set():
                 await asyncio.sleep(0.02)
         data = deepcopy(payload)
@@ -87,7 +99,7 @@ def site(tmp_path, monkeypatch, browser):
         db.save_analysis(42, "profile", "test", data)
         db.update_job(job_id, status="done", user_id=42, progress=1)
 
-    def fake_import(db, job_id, player_id):
+    def fake_import(db, job_id, player_id, mode):
         submitted.append(("local", player_id))
         players = [{"id": 1, "username": "One"}, {"id": 2, "username": "Two"}]
         for player in players:
@@ -124,7 +136,8 @@ def site(tmp_path, monkeypatch, browser):
             page.goto(base)
             page.wait_for_selector("#setup-link")
             yield SimpleNamespace(
-                page=page, base=base, submitted=submitted, finish=waiting, paths=paths
+                page=page, base=base, submitted=submitted, finish=waiting, paths=paths,
+                next_page=next_page,
             )
             assert not errors
         finally:
@@ -398,3 +411,97 @@ def test_web_cached_named_compare_and_wrong_target(site):
     page.keyboard.press("Escape")
     page.wait_for_selector('[data-compare="peers"][aria-pressed="true"]')
     assert page.inner_text("#player-name") == "User1"
+
+
+def test_web_progressive_profile_preserves_search_and_drafts(site):
+    page = site.page
+    reads = []
+    page.on("request", lambda r: reads.append(r.url) if "/jobs/" in r.url else None)
+    page.fill("#user-input", "Alice")
+    page.press("#user-input", "Enter")
+    page.click("#setup-link")
+    page.fill("#setup-client-id", "123")
+    page.fill("#setup-client-secret", "test-secret")
+    page.press("#setup-client-secret", "Enter")
+    page.wait_for_selector("#live-rows tr:nth-child(4)")
+    assert page.inner_text("#live-user") == "Alice"
+    page.keyboard.press("Control+f")
+    assert page.locator("#live-search").evaluate("el => el === document.activeElement")
+    page.fill("#live-search", "quaver")
+    assert page.locator("#live-rows tr:visible").count() > 0
+    page.click("#background")
+    assert not page.is_visible("#live")
+    page.click("#activity button")
+    assert page.input_value("#live-search") == "quaver"
+    page.click("#setup-btn")
+    page.click("#api-toggle")
+    page.fill("#setup-client-id", "009")
+    page.select_option("#ui-language", "en")
+    assert page.input_value("#setup-client-id") == "009"
+    assert page.inner_text("#setup-title") == "Settings"
+    page.click("#setup-close")
+    site.next_page.set()
+    page.wait_for_selector("#live .tag-name")
+    assert len(page.query_selector_all(".live-axis")) == 3
+    assert page.input_value("#live-search") == "quaver"
+    assert any("since=1" in u for u in reads)
+    for width in (1250, 900, 760, 390, 320):
+        page.set_viewport_size({"width": width, "height": 700})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert page.evaluate("document.querySelector('#live-wrap').scrollWidth <= document.querySelector('#live-wrap').clientWidth + 1")
+    page.set_viewport_size({"width": 1250, "height": 800})
+    page.focus("#live-search")
+    site.finish.set()
+    page.wait_for_selector("#dashboard:visible")
+    assert page.input_value("#map-search") == "quaver"
+    assert page.locator("#map-search").evaluate("el => el === document.activeElement")
+    assert all("quaver" in text for text in page.locator("#top-table tr:visible").all_inner_texts())
+    assert site.submitted == ["Alice"]
+
+
+def test_web_term_tooltips_language_and_preserved_comparison(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector(".distribution")
+    icon = page.locator("#mods-bars .mod-icon").first
+    icon.hover()
+    page.wait_for_selector(".term-tip")
+    assert "(" in page.inner_text(".term-tip")
+    assert not icon.evaluate("img => img.closest('.bar-label').innerText.trim()")
+    tag = page.locator("#tag-bars .tag-name").first
+    tag.focus()
+    assert "/" in page.inner_text(".term-tip")
+    cn = tag.inner_text()
+    assert "/" not in cn
+    page.click("#mod-filter-btn")
+    page.locator("#mod-options .mod-icon").first.hover()
+    page.wait_for_selector("#mod-modal .term-tip")
+    assert not page.locator(".mod-abbr").count()
+    page.locator("#mod-modal .mod-pick.in").first.click()
+    page.click("#mod-apply")
+    page.wait_for_selector("#mod-result-card:visible")
+    page.click('[data-unit="shares"]')
+    page.fill("#map-search", "Double Time")
+    assert 0 < page.locator("#top-table tr:visible").count() < page.locator("#top-table tr").count()
+    page.click("#setup-btn")
+    page.select_option("#ui-language", "en")
+    page.click("#setup-close")
+    assert page.is_visible("#mod-result-card")
+    assert page.input_value("#map-search") == "Double Time"
+    assert page.get_attribute('[data-unit="shares"]', "aria-pressed") == "true"
+    assert "/" in tag.inner_text()
+    tag.focus()
+    assert "\n" in page.inner_text(".term-tip")
+    assert page.get_attribute("html", "lang") == "en"
+    assert not page.locator("#dashboard").evaluate(
+        r"el => /[\u3400-\u9fff]/.test(el.innerText)"
+    )
+    page.reload()
+    page.wait_for_selector(".distribution")
+    assert page.get_attribute("html", "lang") == "en"
+    page.click("#setup-btn")
+    page.select_option("#ui-language", "zh_TW")
+    assert page.inner_text("#setup-title") == "設定"
+    page.select_option("#ui-language", "zh_CN")
+    page.click("#setup-close")
+    assert tag.inner_text() == cn

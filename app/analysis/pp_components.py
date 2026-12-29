@@ -4,7 +4,8 @@ import json
 import logging
 import subprocess
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 
@@ -34,6 +35,7 @@ def enrich_bundle_pp_components(
     *,
     cancelled: Callable[[], bool] | None = None,
     map_client: httpx.Client | None = None,
+    map_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """Attach official pp_aim / pp_speed / pp_reading to API scores.
 
@@ -69,7 +71,16 @@ def enrich_bundle_pp_components(
                 stable_index = loaded
         except (OSError, json.JSONDecodeError):
             stable_index = None
-    maps = resolve_maps(beatmap_ids, index=stable_index, cancelled=cancelled, client=map_client)
+    def update_maps(done: int, total: int) -> None:
+        if map_progress:
+            map_progress(done, total)
+        if progress and total and (done % 5 == 0 or done == total):
+            progress(0.40 + 0.14 * done / total, f"准备谱面 {done}/{total}")
+
+    maps = resolve_maps(
+        beatmap_ids, index=stable_index, cancelled=cancelled, client=map_client,
+        progress=update_maps,
+    )
     if cancelled and cancelled():
         return
     log.info(

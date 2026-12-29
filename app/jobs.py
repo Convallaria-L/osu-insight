@@ -11,13 +11,17 @@ import sys
 import uuid
 from pathlib import Path
 
+import httpx
+
 from app.analysis.pipeline import analyze
 from app.analysis.pp_components import enrich_bundle_pp_components
 from app.bridge import bridge_available
 from app.config import ROOT, Settings
 from app.db import Database
 from app.demo import load_demo_bundle
-from app.ingest import fetch_bundle, fetch_missing_attributes
+from app.ingest import Bundle, fetch_bundle, fetch_missing_attributes, fetch_tags
+from app.live import LiveProfile
+from app.local_progress import run_import
 from app.osu.client import OsuClient
 
 log = logging.getLogger("osu_insight.jobs")
@@ -60,6 +64,78 @@ def _progress_cb(db: Database, job_id: str):
     return progress
 
 
+async def _complete_bundle(client, db, bundle, engine, live, progress, use_bridge):
+    """Tags use the API rate limiter while the independent map/pp work runs in batches."""
+    loop = asyncio.get_running_loop()
+    ordered = sorted(bundle.scores, key=lambda row: row.get("pp") or 0, reverse=True)
+    count = len(ordered)
+    done = 0
+    tag_fraction = 0.0
+    closed = False
+
+    def refresh():
+        if closed:
+            return
+        fraction = done / count if count else 1
+        progress(
+            0.16 + 0.38 * fraction + 0.25 * tag_fraction,
+            f"准备谱面 {done}/{count}" if done < count else "正在补全谱面标签",
+        )
+
+    def tags(cache, sets):
+        nonlocal tag_fraction
+        live.tags(cache, sets)
+        tag_fraction = live.state["tags_done"] / len(sets) if sets else 1
+        refresh()
+
+    def maps(n):
+        nonlocal done
+        if not closed and n >= done and (n == count or n // 5 > done // 5):
+            done = n
+            refresh()
+
+    async def calculate():
+        nonlocal done
+        if not use_bridge:
+            await asyncio.to_thread(enrich_bundle_pp_components, bundle, None)
+            done = count
+            refresh()
+            return
+        # Full best-score records go to the regular calculation, including duplicate maps.
+        # Only their independent per-score pp work is split into batches.
+        with httpx.Client(limits=httpx.Limits(max_connections=4)) as maps_http:
+            start = 0
+            for end in (20, 75, count):
+                end = min(end, count)
+                if end <= start:
+                    continue
+                batch = Bundle(bundle.user, ordered[start:end], bundle.beatmaps,
+                               bundle.attributes, warnings=bundle.warnings)
+                await asyncio.to_thread(
+                    enrich_bundle_pp_components, batch, lambda *_: None, map_client=maps_http,
+                    map_progress=lambda n, total, off=start: loop.call_soon_threadsafe(maps, off + n),
+                )
+                done = start = end
+                live.components(ordered[:end])
+                refresh()
+
+    workers = [asyncio.create_task(calculate()), asyncio.create_task(
+        fetch_tags(client, bundle.beatmaps, bundle.warnings, on_tags=tags)
+    )]
+    try:
+        await asyncio.gather(*workers)
+    finally:
+        closed = True
+        for worker in workers:
+            if not worker.done():
+                worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+    await fetch_missing_attributes(
+        client, db, bundle, engine_version=engine,
+        progress=lambda pct, msg: progress(0.80 + max(0, min(0.08, (pct - 0.61) * 2)), msg),
+    )
+
+
 async def analyze_process(
     db: Database,
     settings: Settings,
@@ -82,44 +158,27 @@ async def analyze_process(
         else:
             engine_version = f"api-{settings.algorithm_epoch}"
             client = OsuClient(settings)
-            # The official bridge returns difficulty attributes (stars/aim/
-            # speed/reading/...) in the same pass that computes pp components.
-            # Use that instead of up to 200 extra API attribute requests.
-            use_bridge_attributes = bridge_available()
-
-            def fetch_progress(pct: float, message: str) -> None:
-                # fetch_bundle reports 100% for its own phase. Calculations
-                # and persistence still have to run before the result is ready.
-                end = 0.36 if use_bridge_attributes else 0.60
-                progress(pct * end, "成绩读取完成" if pct >= 1 else message)
-
+            live = LiveProfile(db, job_id)
+            saved_user = (db.find_user_by_id(int(username))
+                          if username.isascii() and username.isdigit() and len(username) <= 18
+                          else db.find_user(username))
+            if saved_user:
+                live.cached(db.latest_analysis(int(saved_user["id"])))
             bundle = await fetch_bundle(
-                client,
-                db,
-                username,
-                engine_version=engine_version,
-                progress=fetch_progress,
-                fetch_attributes=not use_bridge_attributes,
+                client, db, username, engine_version=engine_version,
+                progress=lambda pct, msg: progress(
+                    pct * 0.15, "成绩读取完成" if pct >= 1 else msg
+                ),
+                fetch_attributes=False, defer_tags=True, on_user=live.user, on_scores=live.scores,
             )
-            if use_bridge_attributes:
-                progress(0.38, "计算官方 pp 分量（首次可能下载谱面）")
-            await asyncio.to_thread(enrich_bundle_pp_components, bundle, progress)
-            # Bridge-resolved maps normally supply stars/aim/speed/reading.
-            # Fetch API attributes only for rows where the bridge had no map
-            # or errored, so modded SR never silently falls back to the base SR.
-            await fetch_missing_attributes(
-                client,
-                db,
-                bundle,
-                engine_version=engine_version,
-                progress=progress,
-            )
+            await _complete_bundle(client, db, bundle, engine_version, live, progress,
+                                   bridge_available())
 
         # The API ingestion phase has already written the user and snapshot.
         if demo:
             db.upsert_user(bundle.user)
             db.add_snapshot(bundle.user)
-        progress(0.72, "汇总成绩与技能分布")
+        progress(0.90, "汇总成绩与技能分布")
         result = analyze(
             bundle,
             engine_version=engine_version,
@@ -139,6 +198,7 @@ async def analyze_process(
         log.exception("analysis job %s failed", job_id)
         db.update_job(job_id, status="failed", error=str(exc), message="失败")
     finally:
+        db.clear_preview(job_id)
         if client is not None:
             try:
                 await client.close()
@@ -162,9 +222,29 @@ def local_import_hint(detail: str) -> str:
     return "本地成绩导入失败。请检查游戏目录与 pp 引擎，或展开详情查看日志。"
 
 
-def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
+def run_local_import(
+    db: Database, job_id: str, player_id: int | None, mode: str = "official"
+) -> None:
     """Re-run scripts/import_all_players.py (one player or all) as a subprocess."""
     db.update_job(job_id, status="running", progress=0.05, message="读取 Realm")
+    from app import services
+
+    live = LiveProfile(db, job_id)
+    if player_id is not None:
+        try:
+            saved = services.local_payload(mode, str(player_id), refresh_tags=False)
+            if (saved.get("user") or {}).get("id") == player_id:
+                live.cached(saved)
+        except services.ServiceError:
+            pass
+
+    def preview(data):
+        # Keep the richer cached breakdown until the fresh calculations arrive.
+        if data.get("raw_local") and live.state.get("cached"):
+            return
+        live.state = {}
+        live.update(**data)
+
     command = local_import_command(player_id)
     attempts = 2
     last_error = ""
@@ -187,8 +267,11 @@ def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
             pass
 
     def run() -> subprocess.CompletedProcess:
-        return subprocess.run(
+        return run_import(
             command,
+            mode=mode,
+            progress=_progress_cb(db, job_id),
+            publish=preview,
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -202,9 +285,9 @@ def run_local_import(db: Database, job_id: str, player_id: int | None) -> None:
         for attempt in range(1, attempts + 1):
             db.update_job(
                 job_id,
-                progress=0.2,
+                progress=0.05,
                 message=(
-                    "官方引擎重算（可能需要 1-2 分钟）"
+                    "正在读取本地数据库…"
                     if attempt == 1
                     else f"重算失败，正在重试（{attempt}/{attempts}）"
                 ),
@@ -270,11 +353,11 @@ class JobManager:
         task.add_done_callback(lambda _: self._tasks.pop(job_id, None))
         return job_id
 
-    async def start_local_recompute(self, player_id: int | None) -> str:
+    async def start_local_recompute(self, player_id: int | None, mode: str = "official") -> str:
         """Re-run scripts/import_all_players.py (one player, or all players)."""
         job_id = create_local_job(self._db, player_id)
         task = asyncio.create_task(
-            asyncio.to_thread(run_local_import, self._db, job_id, player_id)
+            asyncio.to_thread(run_local_import, self._db, job_id, player_id, mode)
         )
         self._tasks[job_id] = task
         task.add_done_callback(lambda _: self._tasks.pop(job_id, None))

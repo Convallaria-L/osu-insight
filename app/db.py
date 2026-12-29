@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from threading import Lock
+from typing import Any
 
 from app.config import ASSET_ROOT
 
@@ -21,6 +23,8 @@ def _dumps(value: Any) -> str:
 class Database:
     def __init__(self, path: str) -> None:
         self.path = path
+        self._preview_lock = Lock()
+        self._previews: dict[str, dict] = {}
         Path(path).parent.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
@@ -124,10 +128,11 @@ class Database:
 
     # -- beatmaps ----------------------------------------------------------
     def upsert_beatmap(self, beatmap: dict[str, Any]) -> None:
-        if not beatmap.get("id"):
-            return
+        self.upsert_beatmaps([beatmap])
+
+    def upsert_beatmaps(self, beatmaps: Iterable[dict[str, Any]]) -> None:
         with self.connect() as con:
-            con.execute(
+            con.executemany(
                 """
                 INSERT INTO beatmaps (
                     id, beatmapset_id, mode, status, artist, title, creator, version,
@@ -161,30 +166,34 @@ class Database:
                     fetched_at=excluded.fetched_at
                 """,
                 (
-                    beatmap["id"],
-                    beatmap.get("beatmapset_id"),
-                    beatmap.get("mode") or "osu",
-                    beatmap.get("status"),
-                    beatmap.get("artist"),
-                    beatmap.get("title"),
-                    beatmap.get("creator"),
-                    beatmap.get("version"),
-                    beatmap.get("star_rating"),
-                    beatmap.get("bpm"),
-                    beatmap.get("ar"),
-                    beatmap.get("od"),
-                    beatmap.get("cs"),
-                    beatmap.get("hp"),
-                    beatmap.get("drain_time"),
-                    beatmap.get("total_length"),
-                    beatmap.get("max_combo"),
-                    beatmap.get("count_circles"),
-                    beatmap.get("count_sliders"),
-                    beatmap.get("count_spinners"),
-                    beatmap.get("ranked_date"),
-                    beatmap.get("tags"),
-                    _dumps(beatmap),
-                    utcnow(),
+                    (
+                        beatmap["id"],
+                        beatmap.get("beatmapset_id"),
+                        beatmap.get("mode") or "osu",
+                        beatmap.get("status"),
+                        beatmap.get("artist"),
+                        beatmap.get("title"),
+                        beatmap.get("creator"),
+                        beatmap.get("version"),
+                        beatmap.get("star_rating"),
+                        beatmap.get("bpm"),
+                        beatmap.get("ar"),
+                        beatmap.get("od"),
+                        beatmap.get("cs"),
+                        beatmap.get("hp"),
+                        beatmap.get("drain_time"),
+                        beatmap.get("total_length"),
+                        beatmap.get("max_combo"),
+                        beatmap.get("count_circles"),
+                        beatmap.get("count_sliders"),
+                        beatmap.get("count_spinners"),
+                        beatmap.get("ranked_date"),
+                        beatmap.get("tags"),
+                        _dumps(beatmap),
+                        utcnow(),
+                    )
+                    for beatmap in beatmaps
+                    if beatmap.get("id")
                 ),
             )
 
@@ -261,10 +270,11 @@ class Database:
 
     # -- scores ------------------------------------------------------------
     def upsert_score(self, score: dict[str, Any]) -> None:
-        if not score.get("id"):
-            return
+        self.upsert_scores([score])
+
+    def upsert_scores(self, scores: Iterable[dict[str, Any]]) -> None:
         with self.connect() as con:
-            con.execute(
+            con.executemany(
                 """
                 INSERT INTO scores (
                     id, user_id, beatmap_id, ruleset, mods_sig, mods_json, pp,
@@ -289,29 +299,33 @@ class Database:
                     fetched_at=excluded.fetched_at
                 """,
                 (
-                    score["id"],
-                    score.get("user_id"),
-                    score.get("beatmap_id"),
-                    score.get("ruleset") or "osu",
-                    score.get("mods_sig"),
-                    _dumps(score.get("mods") or []),
-                    score.get("pp"),
-                    score.get("accuracy"),
-                    score.get("max_combo"),
-                    score.get("n300"),
-                    score.get("n100"),
-                    score.get("n50"),
-                    score.get("nmiss"),
-                    score.get("nkatu"),
-                    score.get("ngeki"),
-                    score.get("rank"),
-                    score.get("total_score"),
-                    int(bool(score.get("is_perfect_combo"))),
-                    int(bool(score.get("is_lazer"))),
-                    score.get("ended_at"),
-                    score.get("weight"),
-                    _dumps(score),
-                    utcnow(),
+                    (
+                        score["id"],
+                        score.get("user_id"),
+                        score.get("beatmap_id"),
+                        score.get("ruleset") or "osu",
+                        score.get("mods_sig"),
+                        _dumps(score.get("mods") or []),
+                        score.get("pp"),
+                        score.get("accuracy"),
+                        score.get("max_combo"),
+                        score.get("n300"),
+                        score.get("n100"),
+                        score.get("n50"),
+                        score.get("nmiss"),
+                        score.get("nkatu"),
+                        score.get("ngeki"),
+                        score.get("rank"),
+                        score.get("total_score"),
+                        int(bool(score.get("is_perfect_combo"))),
+                        int(bool(score.get("is_lazer"))),
+                        score.get("ended_at"),
+                        score.get("weight"),
+                        _dumps(score),
+                        utcnow(),
+                    )
+                    for score in scores
+                    if score.get("id")
                 ),
             )
 
@@ -426,10 +440,29 @@ class Database:
         with self.connect() as con:
             con.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", values)
 
+        if status in ("done", "failed", "cancelled"):
+            self.clear_preview(job_id)
+
+    def publish_preview(self, job_id: str, snapshot: dict) -> None:
+        """A running job may replace its read-only UI snapshot, never a saved profile."""
+        with self._preview_lock:
+            rev = self._previews.get(job_id, {}).get("revision", 0) + 1
+            self._previews[job_id] = {**snapshot, "revision": rev}
+
+    def clear_preview(self, job_id: str) -> None:
+        with self._preview_lock:
+            self._previews.pop(job_id, None)
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as con:
             row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        job = dict(row)
+        with self._preview_lock:
+            if job["status"] == "running" and job_id in self._previews:
+                job["preview"] = self._previews[job_id]
+        return job
 
     def mark_stale_jobs(self) -> None:
         with self.connect() as con:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -131,6 +132,11 @@ class OsuClient:
     async def get_beatmapset(self, beatmapset_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/api/v2/beatmapsets/{int(beatmapset_id)}")
 
+    async def get_country_ranking(self) -> list[dict]:
+        """Country populations for locating alternative public boards with usable coverage."""
+        data = await self._request("GET", "/api/v2/rankings/osu/country")
+        return (data.get("ranking") or []) if isinstance(data, dict) else []
+
     async def get_best_scores(self, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
         payload = await self._request(
             "GET",
@@ -174,6 +180,7 @@ class OsuClient:
         *,
         best_pages: int = 2,
         recent_limit: int = 0,
+        on_page: Callable[[list[dict]], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Best scores only (up to 200), de-duplicated by score id.
 
@@ -197,6 +204,8 @@ class OsuClient:
                 user_id, "best", limit=100, offset=page * 100
             )
             add(rows)
+            if rows and on_page:
+                on_page(list(collected))
             if len(rows) < 100:
                 break
 

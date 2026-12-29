@@ -1,7 +1,12 @@
 /* The summary always describes this player, even while another player is loading. */
 "use strict";
-function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps }) {
-  const axes = {aim: "瞄准", speed: "速度", reading: "读图"};
+function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps }) {
+  const {t, modIconsHtml} = ui;
+  const axes = {
+    get aim() { return t("瞄准"); },
+    get speed() { return t("速度"); },
+    get reading() { return t("读图"); },
+  };
   const toggle = (selector, visible) => $(selector).classList.toggle("hidden", !visible);
   const chart = $("#trend-chart");
   const two = number => Number(number).toLocaleString("en-US", {
@@ -29,7 +34,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     }
   };
 
-  function remoteImage(url, parent, replace = false) {
+  function remoteImage(url, parent, replace = false, guard = null) {
     try {
       const src = new URL(url);
       if (src.protocol !== "https:" || src.username || src.password || src.port ||
@@ -39,7 +44,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       img.referrerPolicy = "no-referrer";
       const current = model;
       img.onload = () => {
-        if (model === current && parent.isConnected) {
+        if ((guard ? guard() : model === current) && parent.isConnected) {
           if (replace) parent.replaceChildren(img);
           else parent.append(img);
         }
@@ -60,26 +65,26 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       remoteImage(u.cover_url, $("#cover-art"), true);
     }
     $("#player-name").textContent = u.username || "—";
-    $("#player-sub").textContent = demo ? "演示数据" : local ? "本地重算" : "osu! API";
-    $("#player-sub").title = demo ? "真实谱面 · 合成成绩" : generatedTime(meta.generated_at);
+    $("#player-sub").textContent = demo ? t("演示数据") : local ? t("本地重算") : "osu! API";
+    $("#player-sub").title = demo ? t("真实谱面 · 合成成绩") : generatedTime(meta.generated_at);
     const headline = local ? c.pp_total_estimate ?? c.pp_recomputed ?? u.pp : u.pp;
     const metrics = [];
     if (!local && c.global_rank) {
-      metrics.push(["全球排名", "#" + fmtInt(c.global_rank)]);
-      if (c.country_rank) metrics.push(["地区排名" + (u.country_code ? " · " + u.country_code : ""), "#" + fmtInt(c.country_rank)]);
+      metrics.push([t("全球排名"), "#" + fmtInt(c.global_rank)]);
+      if (c.country_rank) metrics.push([t("地区排名") + (u.country_code ? " · " + u.country_code : ""), "#" + fmtInt(c.country_rank)]);
     } else {
-      metrics.push(["游玩次数", fmtInt(c.play_count)], ["最高单曲 pp", fmtPp(c.top_play_pp)]);
+      metrics.push([t("游玩次数"), fmtInt(c.play_count)], [t("最高单曲 pp"), fmtPp(c.top_play_pp)]);
     }
-    if (c.accuracy != null) metrics.push(["准确率", Number(c.accuracy).toFixed(2) + "%"]);
+    if (c.accuracy != null) metrics.push([t("准确率"), Number(c.accuracy).toFixed(2) + "%"]);
     const pair = ([title, value]) => `<div><small>${esc(title)}</small><strong>${esc(value)}</strong></div>`;
     $("#profile-stats").innerHTML = `<div class="total-pp"><b id="player-pp">${fmtPp(headline)}</b> pp</div>` + metrics.map(pair).join("");
     $("#metrics").innerHTML = [
-      ["游玩次数", fmtInt(c.play_count_total ?? c.play_count)], ["最高单曲 pp", fmtPp(c.top_play_pp)],
-      ["最高 SR", c.max_sr ? c.max_sr + "★" : "—"], ["Top 20 平均 SR", c.avg_top_sr ? c.avg_top_sr + "★" : "—"],
+      [t("游玩次数"), fmtInt(c.play_count_total ?? c.play_count)], [t("最高单曲 pp"), fmtPp(c.top_play_pp)],
+      [t("最高 SR"), c.max_sr ? c.max_sr + "★" : "—"], [t("Top 20 平均 SR"), c.avg_top_sr ? c.avg_top_sr + "★" : "—"],
     ].map(pair).join("");
-    $("#recon").textContent = demo ? "合成示例" : local ? "本地重算" : c.pp_delta_pct == null ? "无法对账" :
-      Math.abs(c.pp_delta_pct) < 1 ? "官方 pp 已对齐" : "对账偏差 " + Number(c.pp_delta_pct).toFixed(2) + "%";
-    $("#model-note").textContent = `加权成绩 ${fmtPp(c.pp_recomputed)} pp　奖励 ${fmtPp(c.bonus_pp)} pp　重算 ${fmtPp(c.pp_total_estimate)} pp`;
+    $("#recon").textContent = demo ? t("合成示例") : local ? t("本地重算") : c.pp_delta_pct == null ? t("无法对账") :
+      Math.abs(c.pp_delta_pct) < 1 ? t("官方 pp 已对齐") : t("对账偏差 ") + Number(c.pp_delta_pct).toFixed(2) + "%";
+    $("#model-note").textContent = t`加权成绩 ${fmtPp(c.pp_recomputed)} pp　奖励 ${fmtPp(c.bonus_pp)} pp　重算 ${fmtPp(c.pp_total_estimate)} pp`;
   }
 
   function mix(skills) {
@@ -87,7 +92,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     const shares = skills?.shares;
     toggle("#mix-details", Boolean(shares));
     if (!shares) {
-      target.innerHTML = '<span class="muted">暂无可用的技能分量</span>';
+      target.innerHTML = `<span class="muted">${t("暂无可用的技能分量")}</span>`;
       return;
     }
     const keys = Object.keys(axes);
@@ -114,14 +119,14 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
         const bonus = p.bonus_pp ?? (416.6667 * (1 - 0.995 ** Math.min(1000, Number(p.scores) || 0)));
         const weighted = Number(p.weighted_pp ?? p.pp);
         const total = p.bonus_pp == null ? weighted + bonus : Number(p.pp);
-        return [p.month, total, `加权 ${two(weighted)} + 奖励 ${two(bonus)} · ${fmtInt(p.scores)} 张谱面`];
+        return [p.month, total, t`加权 ${two(weighted)} + 奖励 ${two(bonus)} · ${fmtInt(p.scores)} 张谱面`];
       });
     }
     if (series.length < 2) {
       seriesType = "plays";
       series = (model.top_plays || []).filter(p => p.pp != null).map(p => ["#" + p.position, Number(p.pp), p.title]);
     }
-    $("#trend-title").textContent = {rank: "全球排名走势", monthly: "月度 Top200 pp", plays: "最佳成绩 pp 分布"}[seriesType];
+    $("#trend-title").textContent = {rank: t("全球排名走势"), monthly: t("月度 Top200 pp"), plays: t("最佳成绩 pp 分布")}[seriesType];
     const ranges = seriesType === "rank" ? [30,90] : seriesType === "monthly" ? [6,12] : [];
     const items = ranges.filter(n => n < series.length - 1);
     period = items.at(-1) || 0;
@@ -131,7 +136,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
         const button = document.createElement("button");
         button.type = "button";
         button.dataset.period = n;
-        button.textContent = n === 0 ? "全部" : n + (seriesType === "rank" ? " 天" : " 个月");
+        button.textContent = n === 0 ? t("全部") : n + (seriesType === "rank" ? t(" 天") : t(" 个月"));
         button.onclick = () => { period = n; drawTrend(); };
         $("#trend-period").append(button);
       }
@@ -147,14 +152,14 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     delta.textContent = "";
     chart.onpointermove = chart.onpointerdown = chart.onpointerleave = null;
     if (points.length < 2) {
-      chart.textContent = "暂时没有足够的数据绘制趋势";
+      chart.textContent = t("暂时没有足够的数据绘制趋势");
       return;
     }
     const values = points.map(p => p[1]);
     const n = values.length - 1;
     const change = (values[n] - values[0]) * (rank ? -1 : 1);
     if (seriesType !== "plays") {
-      delta.textContent = (change > 0 ? "↑ " : change < 0 ? "↓ " : "") + fmtPp(Math.abs(change)) + (rank ? " 名" : " pp");
+      delta.textContent = (change > 0 ? "↑ " : change < 0 ? "↓ " : "") + fmtPp(Math.abs(change)) + (rank ? t(" 名") : " pp");
       delta.classList.toggle("down", change < 0);
       delta.title = points[0][0] + " → " + points[n][0];
     }
@@ -217,7 +222,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       return true;
     }).slice(0,3);
     toggle("#highlights", plays.length > 0);
-    $("#all-scores").textContent = `全部 ${plays.length} 条  ›`;
+    $("#all-scores").textContent = t`全部 ${plays.length} 条  ›`;
     $("#all-scores").onclick = () => jump("top-plays");
     const list = $("#highlight-list");
     list.replaceChildren();
@@ -228,11 +233,12 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       row.className = "highlight";
       const art = covers.get(p.title) || ["wave","q","flame"][Math.abs(Number(p.beatmap_id) || 0)%3];
       const caption = `${p.title} · ${p.artist} [${p.version}]`;
-      row.title = caption + " · 在 Top 200 中查看";
+      row.title = caption + t(" · 在 Top 200 中查看");
+      row.setAttribute("aria-label", row.title + " · " + ui.parts(p.mods).map(ui.name).join(", "));
       row.innerHTML = `<span class="track-art"><img src="/static/art/${art}.svg" alt=""></span>
         <span class="track-name"><b>${esc(p.title)}</b><small>${esc(p.artist)} · ${esc(p.version)}</small></span>
         <span class="track-sr">${p.sr == null ? "—" : "★ " + two(p.sr)}</span>
-        <span class="track-mods">${esc(p.mods || "NM")}</span>
+        <span class="track-mods" title="">${modIconsHtml(p.mods, false)}</span>
         <span class="track-acc">${p.acc == null ? "—" : two(p.acc)+"%"}</span>
         <span class="track-pp">${fmtPp(p.pp)} <small>pp</small></span><span aria-hidden="true">›</span>`;
       row.onclick = () => {
@@ -286,7 +292,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     toggle("#comparison-body", !hide);
     toggle("#comparison-units", !hide && Boolean(result?.members));
     $("#comparison-close").setAttribute("aria-expanded", String(!hide));
-    $("#comparison-close").textContent = hide ? "展开" : "收起";
+    $("#comparison-close").textContent = hide ? t("展开") : t("收起");
   }
 
   function choose(next) {
@@ -307,7 +313,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
   function fillChoices(list) {
     choices = list;
     const demo = source.kind === "demo";
-    selector.replaceChildren(new Option(demo ? "选择示例玩家" : "已分析的玩家", ""));
+    selector.replaceChildren(new Option(demo ? t("选择示例玩家") : t("已分析的玩家"), ""));
     for (const p of list) {
       const extra = p.total ? " · " + fmtPp(p.total) + " pp" : "";
       selector.append(new Option(p.name + extra, p.id));
@@ -323,7 +329,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     const pos = value => (100 * (value-start)/(end-start)).toFixed(3) + "%";
     const peak = Math.max(...counts);
     const bars = counts.map((n,i) => `<i style="left:${pos(start+i*step)};width:${100*Math.min(step,end-start-i*step)/(end-start)}%;height:${n ? 2 + 21*n/peak : 0}px"></i>`).join("");
-    const title = "最低、下四分位、中位、上四分位、最高 " +
+    const title = t("最低、下四分位、中位、上四分位、最高 ") +
       [values[0], q1, reference, q3, values.at(-1)].map(two).join(" · ") + (shares ? "%" : " pp");
     return `<div class="distribution" role="img" tabindex="0" aria-label="${title}">
         ${bars}
@@ -345,7 +351,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       bars[i].classList.add("pointed");
       const a = start + i*step, b = Math.min(a+step,end);
       const sign = i === counts.length-1 ? "≤" : "<";
-      tip.textContent = `${two(a)} ≤ ${axes[row.axis]} ${sign} ${two(b)}${shares ? "%" : " pp"} · ${counts[i]} 人`;
+      tip.textContent = t`${two(a)} ≤ ${axes[row.axis]} ${sign} ${two(b)}${shares ? "%" : " pp"} · ${counts[i]} 人`;
       tip.classList.remove("hidden");
       const left = (i+.5)*step/(end-start) * graph.clientWidth - tip.offsetWidth/2;
       tip.style.left = Math.max(0, Math.min(graph.clientWidth-tip.offsetWidth,left)) + "px";
@@ -375,8 +381,8 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     const number = v => two(v) + (shares ? "%" : ' <small>pp</small>');
     updatePressed("#comparison-units","unit",unit);
     toggle("#comparison-units", !$("#comparison-body").classList.contains("hidden"));
-    const titles = group ? ["技能","排名邻近玩家的分布","本人","中位数","中间 50%","高于人数"]
-      : ["技能","本人 / 参考",base.name,members[0].name,shares?"差值（百分点）":"差值（pp）"];
+    const titles = group ? [t("技能"),t("排名邻近玩家的分布"),t("本人"),t("中位数"),t("中间 50%"),t("高于人数")]
+      : [t("技能"),t("本人 / 参考"),base.name,members[0].name,shares?t("差值（百分点）"):t("差值（pp）")];
     $("#compare-grid").classList.toggle("is-group", group);
     const hdr = `<div class="comparison-line legend">${titles.map(t => `<span title="${esc(t)}">${esc(t)}</span>`).join("")}</div>`;
     $("#compare-grid").innerHTML = hdr + rows.map(row => {
@@ -394,34 +400,40 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
       $("#compare-grid").querySelectorAll(".distribution").forEach((el,i) => bindDistribution(el,rows[i],shares));
     }
     note.textContent = group
-      ? "圆点是本人，竖线是中位数，色带表示中间 50% 的玩家。" +
-        (result.count < 10 ? "样本较少，仅供参考。" : "") +
-        (shares ? "占比只反映技能构成。" : "") +
-        (result.online && (result.count < result.capacity || result.stale) && !job?.online ? "联网会下载缺失谱面，可随时停止。" : "")
-      : "差值 = 本人 − 对方。" + (shares ? "占比反映技能构成，不能直接判断强弱。" : "按最佳成绩加权，不含准确率分量和奖励 pp。");
+      ? (result.preview_size ? t("当前按每人前 20 张谱面比较。") : "") +
+        t("圆点是本人，竖线是中位数，色带表示中间 50% 的玩家。") +
+        (result.count < 10 ? t("样本较少，仅供参考。") : "") +
+        (shares ? t("占比只反映技能构成。") : "") +
+        (result.online && (result.count < result.capacity || result.stale) && !job?.online ? t("联网会下载缺失谱面，可随时停止。") : "")
+      : t("差值 = 本人 − 对方。") + (shares ? t("占比反映技能构成，不能直接判断强弱。") : t("按最佳成绩加权，不含准确率分量和奖励 pp。"));
   }
 
   function rangeText(data) {
     if (!data.window) return "";
     const [low, high] = data.window;
-    return (data.demo ? "合成示例 · " : "") +
-      `全球 #${fmtInt(low)}–#${fmtInt(high)} · ${data.count}/${data.capacity} 人` +
-      (data.region ? ` · 从 ${data.region} 区补充` : "");
+    if (!data.count) return t`全球 #${fmtInt(data.rank)}`;
+    return [data.demo && t("合成示例"), data.preview_size && t("前 20 张速览"), data.expanded && t("相近排名"),
+      t`全球 #${fmtInt(low)}–#${fmtInt(high)} · ${data.count}/${data.capacity} 人`,
+      data.expanded && data.sample_regions?.length === 1 && data.sample_regions[0]].filter(Boolean).join(" · ");
   }
 
   function sampleDetails() {
     if (!result?.members || !$("#compare-details").open) return;
     const {base, members} = result;
     const group = mode === "peers";
-    const rule = group ? "<p>按分析时的全球排名选取，排除本人。至少 20 条成绩，分量覆盖率不低于 80%。点玩家名可直接比较。</p>" : "";
-    const header = "<tr><th>玩家</th><th>瞄准</th><th>速度</th><th>读图</th><th>总 pp</th><th>成绩数</th><th>来源</th></tr>";
+    const rule = group ? "<p>" + t("按分析时的全球排名选取，排除本人。至少 20 条成绩，分量覆盖率不低于 80%。") +
+      (result.expanded ? t`全球前后 50 名内有 ${result.exact_count} 人，其余样本的全球名次差不超过 1%。` : "") +
+      (result.sample_regions?.length ? t`样本地区 ${esc(result.sample_regions.join(" / "))}　` : "") +
+      t("点玩家名可直接比较。") + "</p>" : "";
+    const header = "<tr>" + [t("玩家"),axes.aim,axes.speed,axes.reading,t("总 pp"),t("成绩数"),t("来源")]
+      .map(label => `<th>${esc(label)}</th>`).join("") + "</tr>";
     const rows = [base,...members].map((p,i) => {
       const date = generatedTime(p.date).slice(0,10);
-      const origin = {api:"osu! API",local:"本地",demo:"示例"}[p.source];
+      const origin = {api:"osu! API",local:t("本地"),demo:t("示例")}[p.source];
       const rank = p.rank ? "#" + fmtInt(p.rank) + "　" : "";
       const name = !group || !i ? esc(p.name) : `<button type="button" class="inline" data-member="${i-1}">${esc(p.name)}</button>`;
       const skills = Object.keys(axes).map(k => unit === "pp" ? two(p[unit][k]) : two(p[unit][k]*100) + "%");
-      return `<tr><td>${rank}${name}${i === 0 ? "（本人）" : ""}</td>
+      return `<tr><td>${rank}${name}${i === 0 ? t("（本人）") : ""}</td>
         ${skills.map(v=>`<td>${v}</td>`).join("")}<td>${p.total ? two(p.total) : "—"}</td>
         <td>${fmtInt(p.sample)} / ${fmtInt(p.available)}</td><td>${origin} ${esc(date)}</td></tr>`;
     }).join("");
@@ -445,36 +457,53 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     const group = mode === "peers";
     if (!group && data.choices) fillChoices(data.choices);
     $("#comparison-info").textContent = rangeText(data);
-    $("#compare-online").textContent = group ? "联网补充样本" : (data.members ? "更新对方成绩" : "联网查询");
-    const cost = "最多读取 100 人的公开成绩并下载缺失谱面。首次计算耗时较长，可随时停止并保留进度。";
+    $("#compare-online").textContent = group ? t("联网补充样本") : (data.members ? t("更新对方成绩") : t("联网查询"));
+    const cost = t("最多读取 100 人的公开成绩并下载缺失谱面。首次计算耗时较长，可随时停止并保留进度。");
     $("#compare-online").title = group ? cost : "";
     if (data.reason === "insufficient") {
-      status.textContent = `已找到 ${data.count} 位邻近玩家，至少需要 ${data.minimum} 位才能显示分布。`;
-      note.textContent = data.online ? cost : data.rank > 10000 && source.mode === "official"
-        ? "超出可查询的排行榜范围，只统计已有分析。" : "可以先分析排名相邻的玩家，或切换到指定玩家。";
+      if (data.searched) {
+        status.textContent = data.discovered
+          ? t`已查到 ${data.discovered} 位候选，${data.count} 位达到统计要求，至少需要 3 位。`
+          : t("可查榜单内暂未找到相近名次。");
+        note.textContent = (data.discovered ? t("每人至少需要 20 条可计算成绩，分量覆盖率不低于 80%。") : "") +
+          (data.regions?.length ? t`已查地区榜 ${data.regions.join(" / ")}` : "");
+      } else {
+        status.textContent = data.count || !data.online
+          ? t`本机有 ${data.count} 位可比玩家，至少需要 3 位才能显示分布。`
+          : t("本机还没有同水平样本，尚未联网查找。");
+        if (!data.count) $("#compare-online").textContent = t("联网查找同水平玩家");
+        note.textContent = data.online
+          ? (data.flexible ? t("优先取全球名次最接近的 100 人，名次差不超过 1%。") : "") +
+            t("先用每人前 20 张谱面速览，再补全成绩。会下载缺失谱面，可随时停止。")
+          : t("可以先分析排名相邻的玩家，或切换到指定玩家。");
+      }
     } else if (data.reason === "no_rank" && data.online) {
-      status.textContent = "本地成绩没有全球排名，可用玩家 ID 联网匹配。";
+      status.textContent = t("本地成绩没有全球排名，可用玩家 ID 联网匹配。");
       note.textContent = cost;
-      $("#compare-online").textContent = "查询排名并比较";
+      $("#compare-online").textContent = t("查询排名并比较");
     } else if (data.reason === "select") {
-      note.textContent = data.demo ? "此处使用合成示例，选择一位玩家查看差异。" :
-        (data.online ? "先查找已分析的玩家。需要下载成绩时会另行提示。" : "当前模式仅支持相同计分范围的本地玩家。");
+      note.textContent = data.demo ? t("此处使用合成示例，选择一位玩家查看差异。") :
+        (data.online ? t("先查找已分析的玩家。需要下载成绩时会另行提示。") : t("当前模式仅支持相同计分范围的本地玩家。"));
     } else if (data.reason === "uncached") {
-      status.textContent = data.online ? "尚未分析这位玩家，可联网获取其公开成绩。" :
-        "未找到相同计分范围的本地记录，请先分析该玩家。";
+      status.textContent = data.online ? t("尚未分析这位玩家，可联网获取其公开成绩。") :
+        t("未找到相同计分范围的本地记录，请先分析该玩家。");
     } else if (data.reason) {
-      status.textContent = message[data.reason] || message.failed;
+      status.textContent = t(message[data.reason] || message.failed);
     } else {
       const {members} = data;
       if (!group) {
-        $("#comparison-info").textContent = (data.demo ? "合成示例 · " : "") +
+        $("#comparison-info").textContent = (data.demo ? t("合成示例 · ") : "") +
           `${members[0].name} · ${fmtPp(members[0].total)} pp`;
       }
       renderBars();
-      toggle("#compare-details", true);
+      toggle("#compare-details", !data.paused);
+      if (data.paused) {
+        status.textContent = t("已停止，保留当前速览。");
+        $("#compare-online").textContent = t("继续计算");
+      }
     }
-    if (data.warning) status.textContent += message[data.warning] || message.failed;
-    if (group && data.stale && data.count === data.capacity) $("#compare-online").textContent = "更新样本";
+    if (data.warning) status.textContent += t(message[data.warning] || message.failed);
+    if (group && data.stale && data.count === data.capacity) $("#compare-online").textContent = t("更新样本");
     const available = group ? (!data.members || data.count < data.capacity || data.stale) : data.members?.[0]?.source !== "local";
     toggle("#compare-online", data.online && available &&
       (!data.reason || ["insufficient","uncached","network","not_found","no_rank"].includes(data.reason)));
@@ -494,7 +523,7 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     };
     $("#comparison").setAttribute("aria-busy", "true");
     $("#compare-go").disabled = true;
-    status.textContent = online ? "正在连接 osu!…" : "正在查找已分析的玩家…";
+    status.textContent = online ? t("正在连接 osu!…") : t("正在查找已分析的玩家…");
     try {
       const key = await api(endpoint, {method: "POST", headers: {"Content-Type":"application/json"},
         body: JSON.stringify(payload)});
@@ -507,21 +536,27 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
           showResult(state.result || {reason:"cancelled"});
           return;
         }
-        if (state.preview && state.preview.count !== ticket.count) {
-          ticket.count = state.preview.count;
+        const stamp = state.preview?.count + "/" + (state.preview?.preview_size || 0);
+        if (state.preview?.window && stamp !== ticket.stamp) {
+          ticket.stamp = stamp;
           $("#comparison-info").textContent = rangeText(state.preview);
           if (state.preview.members) {
             result = state.preview;
             renderBars();
           }
         }
-        const stages = {ranking:"正在查找邻近排名…", profile:"正在读取玩家资料…",
-          calculate:`正在计算技能分量 ${state.index} / ${state.count}…`};
-        if (stages[state.stage]) status.textContent = stages[state.stage];
+        const stages = {ranking:t("正在查找邻近排名…"), profile:t("正在读取玩家资料…"),
+          quick:t`正在生成前 20 张速览 · ${state.index}/${state.count} 人`,
+          calculate:t`正在计算技能分量 ${state.index} / ${state.count}…`};
+        const preview = state.preview;
+        if (stages[state.stage]) status.textContent = [
+          preview?.discovered && t`找到 ${preview.discovered} 位候选`, stages[state.stage],
+          preview?.maps && t`谱面 ${preview.maps[0]}/${preview.maps[1]}`,
+        ].filter(Boolean).join(" · ");
         await new Promise(resolve => setTimeout(resolve, online ? 500 : 110));
       }
     } catch {
-      if (job === ticket) status.textContent = "对比请求失败，请检查本地服务后重试。";
+      if (job === ticket) status.textContent = t("对比请求失败，请检查本地服务后重试。");
     } finally {
       release(ticket);
       if (job === ticket) {
@@ -560,7 +595,13 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     $('[data-compare="peers"]').focus({preventScroll:true});
   }
   $("#comparison-close").onclick = () => collapse(!$("#comparison-body").classList.contains("hidden"));
-  $("#compare-stop").onclick = () => run(false);
+  $("#compare-stop").onclick = () => {
+    if (!result?.preview_size) return run(false);
+    const saved = result;
+    reset();
+    $("#comparison").setAttribute("aria-busy", "false");
+    showResult({...saved, paused:true});
+  };
   window.addEventListener("pagehide", () => {
     if (job?.id) {
       fetch(`${endpoint}/${job.id}`, {method:"DELETE", keepalive:true}).catch(() => {});
@@ -590,5 +631,19 @@ function createProfile({ $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryP
     toggle("#compare-jump", Boolean(breakdown?.shares));
     if (breakdown?.shares) choose("peers");
   }
-  return {render, close, comparingPlayer: () => mode === "player"};
+  function relabel(breakdown) {
+    if (!model) return;
+    identity();
+    mix(breakdown);
+    const previous = period;
+    setupTrend();
+    period = previous;
+    drawTrend();
+    highlight(model.top_plays || []);
+    const collapsed = $("#comparison-body").classList.contains("hidden");
+    if (!job && result) showResult(result);
+    if (choices.length) fillChoices(choices);
+    collapse(collapsed);
+  }
+  return {render, relabel, close, remoteImage, comparingPlayer: () => mode === "player"};
 }

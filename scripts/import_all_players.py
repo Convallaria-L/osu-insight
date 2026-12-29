@@ -1,8 +1,8 @@
 """Import every local lazer player into data/local_players/<id>/.
 
 This is a thin wrapper around import_lazer.py:
-  1. list players from client.realm
-  2. run import_lazer.py --player <id> for each
+  1. read client.realm once from a private copy
+  2. run the importer for each player in the same isolated process
   3. copy official/all/player JSON into data/local_players/<id>/
   4. write data/local_players.json index and refresh the default root files
 
@@ -14,95 +14,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import shutil
-import subprocess
-
-# Keep child console programs (bridge, CLI helpers) from flashing a
-# console window when the windowed Qt app spawns them on Windows.
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
+import traceback
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import ROOT as HOME  # noqa: E402
+from app.config import ROOT  # noqa: E402
+from app.local_progress import ImportProgress  # noqa: E402
+from app.setup import lazer_realm_path  # noqa: E402
+from scripts import import_lazer  # noqa: E402
 
-ROOT = HOME
-IMPORT = Path(__file__).resolve().with_name("import_lazer.py")
 PLAYERS_DIR = ROOT / "data" / "local_players"
 INDEX = ROOT / "data" / "local_players.json"
 DATA = ROOT / "data"
-FROZEN = bool(getattr(sys, "frozen", False))
-ENV = os.environ.copy()
-ENV["PYTHONIOENCODING"] = "utf-8"
-ENV["PYTHONUTF8"] = "1"
-
-
-def child_args(user_id: int, offline: bool) -> list[str]:
-    if FROZEN:
-        args = [sys.executable, "--cli", "import-lazer", "--player", str(user_id)]
-    else:
-        args = [sys.executable, "-u", str(IMPORT), "--player", str(user_id)]
-    if offline:
-        args.append("--offline")
-    return args
-
-
-def list_command(output: Path) -> list[str]:
-    if FROZEN:
-        return [
-            sys.executable, "--cli", "import-lazer", "--list-players", "--list-output", str(output)
-        ]
-    return [sys.executable, "-u", str(IMPORT), "--list-players", "--list-output", str(output)]
-
-PLAYER_RE = re.compile(r"^\s*(\d+)\s+(.+?)\s+(\d+) scores\s*$")
-
-
-def list_players() -> list[tuple[int, str, int]]:
-    output = DATA / "import_list_players.txt"
-    try:
-        output.unlink()
-    except OSError:
-        pass
-    result = subprocess.run(
-        list_command(output),
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=ENV,
-        timeout=300,
-        creationflags=NO_WINDOW,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"list players failed:\n{result.stderr}\n{result.stdout}")
-
-    # Windowed (no-console) builds may have no usable stdout in the child;
-    # --list-output writes the same table to a file, which we prefer.
-    text = result.stdout
-    if output.exists():
-        try:
-            file_text = output.read_text(encoding="utf-8")
-            if file_text.strip():
-                text = file_text
-        except OSError:
-            pass
-        finally:
-            try:
-                output.unlink()
-            except OSError:
-                pass
-
-    players: list[tuple[int, str, int]] = []
-    for line in text.splitlines():
-        match = PLAYER_RE.match(line)
-        if match:
-            players.append((int(match.group(1)), match.group(2).strip(), int(match.group(3))))
-    return players
 
 
 def read_json(path: Path) -> dict:
@@ -120,7 +46,17 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    players = list_players()
+    realm = lazer_realm_path()
+    try:
+        with import_lazer.realm_scores(realm) as (copy, scores):
+            return import_players(args, realm, copy, scores, ImportProgress())
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def import_players(args, realm, copy, scores, progress: ImportProgress) -> int:
+    players = import_lazer.player_table(scores)
     if not players:
         print("no players found", file=sys.stderr)
         return 2
@@ -137,28 +73,19 @@ def main() -> int:
     index: list[dict] = []
     failures: list[str] = []
 
-    for user_id, username, total_scores in players:
+    for number, (user_id, username, total_scores) in enumerate(players):
+        progress.player(number, len(players))
         print(f"\n== {username} ({user_id}), {total_scores} scores ==")
-        result = subprocess.run(
-            child_args(user_id, args.offline),
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=ENV,
-            timeout=1800,
-            creationflags=NO_WINDOW,
-        )
-        if result.returncode != 0:
-            print(f"  skip (exit {result.returncode})")
-            tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
-            for line in tail:
-                print(f"  {line}")
-            failures.append(
-                f"{username} ({user_id}) exit {result.returncode}: "
-                + (" | ".join(tail) or "no output")
-            )
+        params = import_lazer.parse_args(["--player", str(user_id)])
+        params.offline = args.offline
+        try:
+            code = import_lazer.import_player(params, realm, copy, scores, progress)
+        except Exception as exc:  # one malformed account must not block other players
+            traceback.print_exc()
+            failures.append(f"{username} ({user_id}): {exc}")
+            continue
+        if code:
+            failures.append(f"{username} ({user_id}): import exited with {code}")
             continue
 
         official_path = DATA / "local_official.json"

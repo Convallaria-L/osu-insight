@@ -14,7 +14,7 @@ def _cjk_literals() -> set[str]:
     root = Path(__file__).resolve().parents[1]
     literals: set[str] = set()
     for name in ("widgets.py", "mod_dialog.py", "setup_dialog.py", "main_window.py", "app.py",
-                 "profile.py", "comparison.py", "artwork.py"):
+                 "profile.py", "comparison.py", "artwork.py", "live.py", "terms.py"):
         tree = ast.parse((root / "desktop" / name).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -92,3 +92,27 @@ def test_theme_and_language_persist_in_settings(tmp_path, monkeypatch):
     reloaded = config.Settings()
     config.apply_saved_settings(reloaded)
     assert reloaded.theme == "light" and reloaded.language == "en"
+
+
+def test_shared_terms_cover_offline_tags_mod_icons_and_language_fallbacks():
+    import json
+
+    from app.main import interface_catalog
+    from desktop import i18n
+    from desktop.terms import tag_text
+
+    root = Path(__file__).resolve().parents[1]
+    icon_dir = root / "web" / "icons" / "mods"
+    glossary = interface_catalog()
+    icons = {p.stem for p in icon_dir.glob("*.png")}
+    assert icons == set(glossary["mods"]) - {"10K", "NM"}
+    assert {"HD", "HR", "NC", "DT", "SV2"} <= icons
+    assert all((icon_dir / f"{s}.png").read_bytes().startswith(b"\x89PNG") for s in icons)
+    tags = json.loads((root / "data" / "related_tags.json").read_text(encoding="utf8"))
+    assert {t.strip().casefold() for entries in tags.values() for t in entries} <= glossary["tags"].keys()
+    assert all(len(entry) == 3 and all(entry) for entry in glossary["tags"].values())
+    assert all(not re.search(r"[\u3400-\u9fff]", english) for english in glossary["en"].values())
+    assert tag_text("custom/未收录") == ("custom/未收录", "custom/未收录")
+    assert i18n.resolve_language("zh-HK") == i18n.resolve_language("zh-Hant") == "zh_TW"
+    assert i18n.resolve_language("zh-Hans") == "zh_CN"
+    assert i18n.resolve_language("fr-FR") == "en"

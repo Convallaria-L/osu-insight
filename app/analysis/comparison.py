@@ -1,4 +1,4 @@
-"""Compare per-player skill components against a fixed, global ranking window."""
+"""Compare per-player skill components using global ranks from the same ruleset."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ MIN_PEERS = 3
 MAX_PEERS = 100
 MIN_PLAYS = 20
 MIN_COVERAGE = 0.8
+# The official performance ranking only exposes the first 200 pages of 50.
+RANKING_LIMIT = 10_000
 
 
 def rank_window(rank: int) -> tuple[int, int]:
@@ -21,6 +23,14 @@ def rank_window(rank: int) -> tuple[int, int]:
         raise ValueError("A global rank is required")
     first = max(1, rank - MAX_PEERS // 2)
     return first, first + MAX_PEERS
+
+
+def search_window(rank: int) -> tuple[int, int]:
+    """Keep exact neighbours where available. Cap wider searches at 1% globally."""
+    if rank <= RANKING_LIMIT:
+        return rank_window(rank)
+    margin = rank // 100
+    return rank - margin, rank + margin
 
 
 def demo_examples(rank: int = 180) -> list[dict]:
@@ -120,6 +130,7 @@ def summarize(payload: dict[str, Any]) -> dict | None:
             "name": name,
             "total": round(total, 2),
             "rank": rank,
+            "country": str(user.get("country_code") or "").upper(),
             "pp": axes,
             "shares": shares,
             "sample": sample,
@@ -154,21 +165,27 @@ def compatible(base: dict, candidates: list[dict]) -> list[dict]:
     return result
 
 
+def usable_peer(player: dict) -> bool:
+    return player["sample"] >= max(MIN_PLAYS, MIN_COVERAGE * player["available"])
+
+
 def nearest(base: dict, candidates: list[dict]) -> list[dict]:
-    """Only actual global neighbours. Do not fill gaps with similar pp or regional ranks."""
-    if not base.get("rank"):
+    """Prefer the closest global positions. A regional position never replaces a global rank."""
+    rank = base.get("rank")
+    if not rank:
         return []
-    low, high = rank_window(base["rank"])
-    ranks = {base["rank"]}
+    low, high = search_window(rank) if base["scope"] == "official" else rank_window(rank)
+    ranks = {rank}
     players = []
     for p in compatible(base, candidates):
         if not p.get("rank") or p["rank"] in ranks or not low <= p["rank"] <= high:
             continue
-        if p["sample"] < MIN_PLAYS or p["sample"] < MIN_COVERAGE * p["available"]:
+        if not usable_peer(p):
             continue
         ranks.add(p["rank"])
         players.append(p)
-    return sorted(players, key=lambda p: p["rank"])
+    players.sort(key=lambda p: (abs(p["rank"] - rank), p["rank"]))
+    return sorted(players[:MAX_PEERS], key=lambda p: p["rank"])
 
 
 def _histograms(rows: list[dict], *, percent: bool) -> None:

@@ -29,7 +29,7 @@ def test_local_api_import_job_on_fresh_db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "database_path", str(tmp_path / "fresh.db"))
     calls = []
 
-    def fake_import(db, job_id, player_id):
+    def fake_import(db, job_id, player_id, mode):
         calls.append((job_id, player_id))
         db.update_job(job_id, status="done", progress=1.0, message="完成")
 

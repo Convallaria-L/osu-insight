@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager
+from functools import lru_cache
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -75,6 +77,17 @@ async def meta(request: Request) -> dict:
     return services.meta(db, request.app.state.client.configured)
 
 
+@app.get("/api/v1/ui")
+@lru_cache(maxsize=1)
+def interface_catalog() -> dict:
+    """One static vocabulary for both interfaces. Importing it does not require Qt."""
+    from desktop.i18n import language_catalog
+
+    terms = json.loads((WEB_DIR / "terms.json").read_text(encoding="utf-8"))
+    labels = json.loads((WEB_DIR / "labels.json").read_text(encoding="utf-8"))
+    return {**language_catalog(labels), **terms}
+
+
 @app.get("/api/v1/setup")
 async def setup_status(request: Request) -> dict:
     """First-run guide / settings status: API binding, local dirs, engine."""
@@ -133,7 +146,7 @@ async def analyze_player(
 
 
 @app.get("/api/v1/jobs/{job_id}")
-async def get_job(request: Request, job_id: str) -> dict:
+async def get_job(request: Request, job_id: str, since: int = 0) -> dict:
     job = request.app.state.jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job 不存在")
@@ -146,6 +159,7 @@ async def get_job(request: Request, job_id: str) -> dict:
         "user_id": job.get("user_id"),
         "created_at": job.get("created_at"),
         "finished_at": job.get("finished_at"),
+        **({"preview": job["preview"]} if job.get("preview", {}).get("revision", 0) > since else {}),
     }
 
 
@@ -215,19 +229,21 @@ async def local_players() -> list:
 
 
 @app.post("/api/v1/local/import")
-async def local_import_all(request: Request) -> dict:
+async def local_import_all(request: Request, mode: str = Query("official", pattern="^(official|all)$")) -> dict:
     """First run: discover local lazer/stable players and import all of them."""
     jobs: JobManager = request.app.state.jobs
-    job_id = await jobs.start_local_recompute(None)
+    job_id = await jobs.start_local_recompute(None, mode)
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.post("/api/v1/local/{player}/recompute")
-async def local_recompute(request: Request, player: str) -> dict:
+async def local_recompute(
+    request: Request, player: str, mode: str = Query("official", pattern="^(official|all)$")
+) -> dict:
     if not player.isdigit():
         raise HTTPException(status_code=400, detail="player 必须是数字 user id")
     jobs: JobManager = request.app.state.jobs
-    job_id = await jobs.start_local_recompute(int(player))
+    job_id = await jobs.start_local_recompute(int(player), mode)
     return {"job_id": job_id, "status": "queued"}
 
 

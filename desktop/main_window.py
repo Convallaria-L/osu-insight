@@ -45,6 +45,7 @@ from desktop.artwork import ArtCache, HomeScene, artwork
 from desktop.comparison import ComparisonPanel
 from desktop.i18n import LANGUAGES, current_language, language_name, set_language, t_dynamic
 from desktop.i18n import t as tr
+from desktop.live import LivePanel, enter
 from desktop.mod_dialog import ModFilterDialog
 from desktop.navigation import AnalysisTask, player_name
 from desktop.setup_dialog import SetupDialog
@@ -148,6 +149,7 @@ class MainWindow(QMainWindow):
         self._refresh_local_players()
         self._update_meta()
         self._show_home()
+        QTimer.singleShot(0, self.home_page, lambda: enter(self.home_page))
         for sequence, callback in (
             ("Ctrl+K", self._show_home), ("Escape", self._back), ("Ctrl+F", self._find_map),
         ):
@@ -328,14 +330,14 @@ class MainWindow(QMainWindow):
 
     def _build_language_menu(self) -> QMenu:
         menu = QMenu(self.language_button)
-        current = current_language()
+        current = getattr(self.api.settings, "language", current_language())
         for code, name in LANGUAGES:
-            action = menu.addAction(("● " if code == current else "　 ") + name)
+            action = menu.addAction(("● " if code == current else "　 ") + (tr(name) if code == "system" else name))
             action.triggered.connect(lambda _checked=False, c=code: self._set_language(c))
         return menu
 
     def _set_language(self, code: str) -> None:
-        if code == current_language():
+        if code == getattr(self.api.settings, "language", current_language()):
             return
         set_language(code)
         try:
@@ -450,28 +452,39 @@ class MainWindow(QMainWindow):
     def _build_loading_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(23, 14, 23, 16)
+        layout.setSpacing(12)
+        self.loading_spacer = QWidget()
+        layout.addWidget(self.loading_spacer, 1)
         card, body = widgets.card()
-        card.setFixedWidth(600)
+        card.layout().setContentsMargins(19, 9, 19, 11)
+        body.setSpacing(5)
+        self.loading_card = card
+        self.loading_area = QHBoxLayout()
+        layout.addLayout(self.loading_area)
+        self.loading_area.addWidget(card)
         header = QHBoxLayout()
         self.loading_title = label("", role="cardTitle", wrap=True)
         self.loading_title.setTextFormat(Qt.TextFormat.PlainText)
         self.elapsed_label = label("", role="muted")
-        header.addWidget(self.loading_title, 1)
+        header.addWidget(self.loading_title)
+        header.addSpacing(8)
         header.addWidget(self.elapsed_label)
+        header.addWidget(self._button("后台运行", self._show_home))
         body.addLayout(header)
         self.loading_msg = label("准备中", role="muted", wrap=True)
         self.loading_msg.setTextFormat(Qt.TextFormat.PlainText)
-        body.addWidget(self.loading_msg)
+        header.insertWidget(2, self.loading_msg, 1)
         self.progress = QProgressBar()
         self.progress.setFixedHeight(8)
         self.progress.setTextVisible(False)
         body.addWidget(self.progress)
-        body.addSpacing(10)
-        actions = QHBoxLayout()
-        actions.addWidget(label("返回主页后任务会继续，可随时查看进度。", role="muted", wrap=True), 1)
-        actions.addWidget(self._button("后台运行", self._show_home))
-        body.addLayout(actions)
-        layout.addWidget(card, 0, Qt.AlignmentFlag.AlignCenter)
+        self.loading_hint = label("返回主页后任务会继续，可随时查看进度。", role="muted", wrap=True)
+        body.addWidget(self.loading_hint)
+        self.live = LivePanel(self.art_cache)
+        layout.addWidget(self.live, 10)
+        self.loading_bottom = QWidget()
+        layout.addWidget(self.loading_bottom, 1)
         return page
 
     def _build_error_page(self) -> QWidget:
@@ -538,6 +551,11 @@ class MainWindow(QMainWindow):
         if self.stack.currentWidget() is self.home_page:
             self._set_home_hint("")
             self.user_input.setFocus()
+        elif self.stack.currentWidget() is self.loading_page and self.live.search.hasFocus():
+            if self.live.search.text():
+                self.live.search.clear()
+            else:
+                self.live.table.setFocus()
         elif self.stack.currentWidget() is self.dashboard_page and self.map_search.hasFocus():
             if self.map_search.text():
                 self.map_search.clear()
@@ -615,15 +633,23 @@ class MainWindow(QMainWindow):
 
     def _show_progress(self, task: AnalysisTask) -> None:
         self._remember_scroll()
+        new_task = self.live.task is not task
         self.stack.setCurrentWidget(self.loading_page)
+        self.live.refresh(task)
+        visible = not self.live.isHidden()
+        self.loading_hint.setVisible(not visible)
+        self.loading_spacer.setVisible(not visible)
+        self.loading_bottom.setVisible(not visible)
+        self.loading_card.setMaximumWidth(16777215 if visible else 660)
+        if new_task:
+            enter(self.loading_card)
         title = tr(task.title)
         if task.subject:
             title += "  " + task.subject
-        self.loading_title.setText(title)
+        self.loading_title.setText(tr("正在更新分析") if visible else title)
         self.loading_msg.setText(t_dynamic(task.job.get("message") or "排队中"))
         pct = int(max(0, min(100, float(task.job.get("progress") or 0) * 100)))
-        # Local imports only report stages. Avoid a percentage stuck at 20%.
-        busy = task.key == "local" or pct == 0
+        busy = pct == 0
         self.progress.setRange(0, 0 if busy else 100)
         if not busy:
             self.progress.setValue(pct)
@@ -683,6 +709,7 @@ class MainWindow(QMainWindow):
             local_first=self.stack.currentWidget() is self.error_page and self._error_settings == "local",
             local_busy=bool(local_task and (not local_task.finished or local_task.job["status"] == "disconnected")),
         )
+        previous_language = getattr(self.api.settings, "language", current_language())
         dialog.exec()
         dialog.deleteLater()
         if self.api.api_configured:
@@ -692,6 +719,8 @@ class MainWindow(QMainWindow):
             self.user_input.setFocus()
             if resume and self.api.api_configured:
                 resume()
+        if previous_language != self.api.settings.language:
+            QTimer.singleShot(0, self._rebuild_for_preferences)
 
     # ------------------------------------------------------------------ jobs
     def _start_job(self, task: AnalysisTask) -> None:
@@ -715,7 +744,26 @@ class MainWindow(QMainWindow):
         self._jobs.pop(task.key, None)
         if task.job["status"] == "done":
             try:
+                query = task.live_query
+                typing = self.live.task is task and self.live.search.hasFocus()
+                anchor = task.live_anchor
                 self._render_dashboard_guarded(task.load(task.job))
+                if query or task.live_scroll or typing:
+                    self.map_search.setText(query)
+
+                    def return_to_score():
+                        if self.stack.currentWidget() is not self.dashboard_page:
+                            return
+                        self._jump("top")
+                        if typing:
+                            self.map_search.setFocus()
+                        for row in range(self.top_table.rowCount()):
+                            item = self.top_table.item(row, 0)
+                            if anchor and item.data(ROLE) == anchor and not self.top_table.isRowHidden(row):
+                                self.top_table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtTop)
+                                break
+
+                    QTimer.singleShot(0, self.top_table, return_to_score)
                 return
             except Exception as exc:
                 retry = task.retry if task.key == "local" else partial(self._open_task, task)
@@ -823,7 +871,7 @@ class MainWindow(QMainWindow):
                 return
             if plan.get("rescan"):
                 player = None
-            started = self.api.start_local_import(int(player) if player else None)
+            started = self.api.start_local_import(int(player) if player else None, mode)
         except Exception as exc:
             self._show_error(str(exc), retry=retry, settings="local")
             return
@@ -959,7 +1007,10 @@ class MainWindow(QMainWindow):
         self._sync_nav()
 
     def _find_map(self) -> None:
-        if self.stack.currentWidget() is self.dashboard_page:
+        if self.stack.currentWidget() is self.loading_page and not self.live.isHidden():
+            self.live.search.setFocus()
+            self.live.search.selectAll()
+        elif self.stack.currentWidget() is self.dashboard_page:
             self._jump("top")
             self.map_search.setFocus()
             self.map_search.selectAll()
@@ -1278,16 +1329,17 @@ class MainWindow(QMainWindow):
             panel = QVBoxLayout()
             panel.setSpacing(4)
             panel.addWidget(label(title, role="panelLabel"))
-            bars = widgets.BarList()
+            bars = widgets.BarList(mods=True)
             bars.set_rows(rows)
             panel.addWidget(bars)
+            panel.addStretch(1)
             panel.addWidget(label(note, role="tiny", wrap=True))
             row.addLayout(panel, 1)
         body.addLayout(row)
         return frame
 
     def _build_tags_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("Top 200 tags")
+        frame, body = widgets.card("Top 200 谱面标签")
         total = int(payload.get("tag_total") or 0)
         tagged = int(payload.get("tag_sample") or 0)
         base = int(payload.get("tag_base") or total or 0)
@@ -1305,7 +1357,7 @@ class MainWindow(QMainWindow):
         body.addWidget(
             label(
                 tr(
-                    "Top200 {total} 张图 · 含 related_tags {tagged} 张；占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。",
+                    "共 {total} 张谱面，{tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。",
                     total=fmt_int(total),
                     tagged=fmt_int(tagged),
                 ),
@@ -1495,6 +1547,9 @@ class MainWindow(QMainWindow):
             ):
                 pill_item = QTableWidgetItem(text)
                 pill_item.setData(ROLE, kind)
+                if column == 4:
+                    pill_item.setToolTip(widgets.mod_text(text))
+                    pill_item.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
                 pill_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 pill_item.setTextAlignment(
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -1521,9 +1576,11 @@ class MainWindow(QMainWindow):
 
             search = " ".join((
                 str(play.get("title") or ""), str(play.get("artist") or ""),
-                str(play.get("version") or ""), str(map_id), mods, platform,
+                str(play.get("version") or ""), str(map_id), mods, platform, widgets.mod_text(mods),
             )).casefold()
-            table.setItem(row_index, 0, widgets.RankItem(play["position"], search))
+            rank = widgets.RankItem(play["position"], search)
+            rank.setData(ROLE, map_id)
+            table.setItem(row_index, 0, rank)
             sr = play.get("sr")
             sr_item = QTableWidgetItem(f"{float(sr):.2f}★" if sr is not None else "—")
             sr_item.setData(ROLE, float(sr) if sr is not None else None)
@@ -1702,7 +1759,7 @@ class MainWindow(QMainWindow):
         table.horizontalHeader().sectionClicked.connect(self._on_top_header_click)
         pill_delegate = widgets.PillDelegate(table)
         table.setItemDelegateForColumn(2, pill_delegate)
-        table.setItemDelegateForColumn(4, pill_delegate)
+        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
         table.setItemDelegateForColumn(3, widgets.StarRatingDelegate(table))
         self._refresh_top_table()
         body.addWidget(table)
@@ -1807,7 +1864,7 @@ class MainWindow(QMainWindow):
         table = self._make_table(columns, height=min(410, 54 + 46 * len(rows)), header_bg=theme.TABLE_HEAD)
         delegate = widgets.PillDelegate(table)
         table.setItemDelegateForColumn(2, delegate)
-        table.setItemDelegateForColumn(4, delegate)
+        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
         table.setRowCount(len(rows))
         for row_index, play in enumerate(rows):
             table.setRowHeight(row_index, 46)
@@ -1839,6 +1896,9 @@ class MainWindow(QMainWindow):
             ):
                 badge = QTableWidgetItem(text)
                 badge.setData(ROLE, kind)
+                if column == 4:
+                    badge.setToolTip(widgets.mod_text(text))
+                    badge.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
                 badge.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row_index, column, badge)
 

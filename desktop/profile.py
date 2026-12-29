@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QPushButton,
     QSizePolicy,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -77,13 +78,17 @@ def hero(data: dict, kind: str, cache: ArtCache, refresh) -> QWidget:
     username.setStyleSheet("color: #ffffff; font-size: 29px; font-weight: 800")
     heading.addWidget(username)
     status = tr("演示数据") if kind == "demo" else (tr("本地重算") if local else "osu! API")
+    if refresh is None:
+        status = tr("上次结果 · 更新中" if meta.get("cached") else "实时预览")
+        if meta.get("raw_local"):
+            status = tr("lazer 原始记录 · 重算中")
     badge = label(status)
     badge.setStyleSheet(
         "color: #eeeaff; background: rgba(228,221,255,0.14);"
         "border-radius: 6px; padding: 3px 8px; font-size: 12px"
     )
     heading.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-    if kind != "demo":
+    if refresh is not None and kind != "demo":
         button = action("刷新", refresh)
         button.setToolTip(tr("重新计算各项数据"))
         button.setStyleSheet(
@@ -96,7 +101,7 @@ def hero(data: dict, kind: str, cache: ArtCache, refresh) -> QWidget:
             badge.setToolTip(stamp.strftime("%Y-%m-%d %H:%M"))
         except (ValueError, OSError, OverflowError):
             pass
-    else:
+    elif kind == "demo":
         badge.setToolTip(tr("真实谱面 · 合成成绩"))
     heading.addStretch()
     info.addLayout(heading)
@@ -329,7 +334,8 @@ class Highlight(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(lambda: callback(play["position"]))
         caption = f"{play.get('title')} · {play.get('artist')} [{play.get('version')}]"
-        self.setAccessibleName(caption + " · " + fmt_pp(play.get("pp")) + " pp")
+        self.mods = str(play.get("mods") or "NM")
+        self.setAccessibleName(caption + " · " + widgets.mod_text(self.mods) + " · " + fmt_pp(play.get("pp")) + " pp")
         self.setToolTip(caption + "\n" + tr("在 Top 200 中查看"))
         self.image = artwork(self._poster(), 168)
         self.url = ""
@@ -340,6 +346,15 @@ class Highlight(QPushButton):
             img = cache.load(self.url)
             if not img.isNull():
                 self.image = img
+
+    def _mod_rect(self):
+        return QRectF(self.width() - 320, 0, 89, self.height())
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._mod_rect().contains(event.pos()):
+            QToolTip.showText(event.globalPos(), widgets.mod_hit(self.mods, self._mod_rect(), event.pos()), self)
+            return True
+        return super().event(event)
 
     def _poster(self):
         fixed = {"FREEDOM DiVE": "wave", "quaver": "q", "Humiliation Supreme": "flame"}
@@ -390,8 +405,7 @@ class Highlight(QPushButton):
         text(90, 31, title_width, 21, detail, 13, theme.MUTED)
         sr = info.get("sr")
         text(w - 420, 0, 74, h, f"★ {sr:.2f}" if sr else "—", 13, theme.YELLOW, True)
-        mods = str(info.get("mods") or "NM")
-        text(w - 320, 0, 85, h, mods, 13, theme.PURPLE, True)
+        widgets.draw_mods(p, self.mods, self._mod_rect())
         acc = info.get("acc")
         text(
             w - 242, 0, 82, h, f"{acc:.2f}%" if acc is not None else "—", 15, theme.TEXT, True, True

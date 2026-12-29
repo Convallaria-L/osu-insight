@@ -17,13 +17,16 @@ from app import services
 from app.analysis.comparison import (
     MAX_PEERS,
     MIN_PEERS,
+    MIN_PLAYS,
     compare,
     compatible,
     demo_examples,
     matches,
     nearest,
     rank_window,
+    search_window,
     summarize,
+    usable_peer,
 )
 from app.analysis.pp_components import enrich_bundle_pp_components
 from app.analysis.skills3 import compute_skills3
@@ -37,10 +40,9 @@ from app.osu.client import OsuClient
 from app.osu.identity import player_name
 from app.osu.mods import canonical
 from app.osu.parse import parse_score, parse_user
+from app.osu.peer_search import PeerSearch, ranking_pages
 
 log = logging.getLogger(__name__)
-RANKING_LIMIT = 10_000
-PAGE_SIZE = 50
 Notify = Callable[..., None]
 
 
@@ -97,68 +99,7 @@ def _pool(db: Database, base: dict) -> list[dict]:
     return compatible(base, pool)
 
 
-def _ranking_pages(rank: int | None, user: dict) -> tuple[list[int], str | None]:
-    """Only request pages intersecting this window. Region is a source, not a different scale."""
-    if not rank:
-        return [], None
-    start, end = rank_window(rank)
-    region = None
-    if rank > RANKING_LIMIT:
-        country = str(user.get("country_code") or "").upper()
-        position = user.get("country_rank")
-        if not (
-            len(country) == 2
-            and country.isascii()
-            and country.isalpha()
-            and type(position) is int
-            and 1 <= position <= RANKING_LIMIT
-        ):
-            return [], None
-        region = country
-        # There can be at most 50 country-mates above and 50 below within +/-50 global ranks.
-        start = max(1, position - MAX_PEERS // 2)
-        end = position + MAX_PEERS // 2
-    return list(
-        range((start - 1) // PAGE_SIZE + 1, (min(end, RANKING_LIMIT) - 1) // PAGE_SIZE + 2)
-    ), region
-
-
-async def _candidates(client, base, pool, pages, region, stop):
-    low, high = rank_window(base["rank"])
-    fresh = {(p["id"], p["rank"]) for p in nearest(base, pool) if _fresh(p)}
-    seen_ids, seen_ranks = {base["id"]}, {base["rank"]}
-    people = []
-    for page in pages:
-        if stop.is_set():
-            break
-        stats_list = await client.get_performance_ranking(page, region)
-        for offset, stats in enumerate(stats_list[:PAGE_SIZE]):
-            raw = stats.get("user") or {}
-            if raw.get("is_bot") or raw.get("is_restricted") or not raw.get("id"):
-                continue
-            user = parse_user({**raw, "statistics": stats})
-            # Only the unfiltered global performance ranking has a meaningful global offset.
-            if region is None and "global_rank" not in stats:
-                user["global_rank"] = (page - 1) * PAGE_SIZE + offset + 1
-            rank, uid = user["global_rank"], str(user["id"])
-            if not rank or not low <= rank <= high or not user["id"] or not user["username"]:
-                continue
-            if uid in seen_ids or rank in seen_ranks or matches(base, user["username"]):
-                continue
-            seen_ids.add(uid)
-            seen_ranks.add(rank)
-            if (uid, rank) not in fresh:
-                people.append(user)
-    # First results are useful even if a large download is interrupted.
-    return sorted(people, key=lambda u: abs(u["global_rank"] - base["rank"]))
-
-
-async def _calculate(
-    client: OsuClient, user: dict, epoch: str, stop: threading.Event, map_client: httpx.Client
-) -> dict | None:
-    """Reproduce the profile's best-per-map calculation without fetching tags or media."""
-    if stop.is_set():
-        return None
+async def _best_plays(client: OsuClient, user: dict) -> list[dict]:
     raw = await client.get_scores_extended(int(user["id"]), best_pages=2, recent_limit=0)
     by_map = {}
     for item in raw:
@@ -169,19 +110,32 @@ async def _calculate(
         if bid not in by_map or by_map[bid]["pp"] < row["pp"]:
             row["mods_sig"] = canonical(row["mods"]).sig
             by_map[bid] = row
-    if not by_map or stop.is_set():
+    return sorted(by_map.values(), key=lambda row: row["pp"], reverse=True)
+
+
+async def _calculate(
+    client: OsuClient, user: dict, epoch: str, stop: threading.Event, map_client: httpx.Client,
+    *, plays: list[dict] | None = None, map_progress=None, minimum: int = 1,
+) -> dict | None:
+    """Use the same pp components as a full profile, reusing any preview computation."""
+    if stop.is_set():
         return None
-    bundle = Bundle(user=user, scores=list(by_map.values()), beatmaps={}, attributes={})
+    if plays is None:
+        plays = await _best_plays(client, user)
+    if len(plays) < minimum or stop.is_set():
+        return None
+    bundle = Bundle(user=user, scores=plays, beatmaps={}, attributes={})
     await asyncio.to_thread(
-        enrich_bundle_pp_components, bundle, cancelled=stop.is_set, map_client=map_client
+        enrich_bundle_pp_components, bundle, cancelled=stop.is_set, map_client=map_client,
+        map_progress=map_progress,
     )
     skills = compute_skills3(bundle.scores)
     if not skills or stop.is_set():
         return None
     return {
-        "user": {key: user.get(key) for key in ("id", "username", "pp", "global_rank")},
+        "user": {key: user.get(key) for key in ("id", "username", "pp", "global_rank", "country_code")},
         "skills3": skills,
-        "career": {"best_map_count": len(by_map)},
+        "career": {"best_map_count": len(plays)},
         "meta": {"source": "api", "algorithm_epoch": epoch, "generated_at": utcnow()},
     }
 
@@ -198,9 +152,18 @@ def _peer_result(base: dict, pool: list[dict], info: dict) -> dict:
     if not base["rank"]:
         return {**info, "reason": "no_rank"}
     players = nearest(base, pool)
+    exact = rank_window(base["rank"])
+    bounds = search_window(base["rank"]) if base["scope"] == "official" else exact
+    ranks = [p["rank"] for p in players]
+    precise = sum(exact[0] <= r <= exact[1] for r in ranks)
+    wider = precise < len(players)
     result = {
         **info,
-        "window": rank_window(base["rank"]),
+        "window": (min(ranks), max(ranks)) if wider else exact,
+        "flexible": bounds != exact,
+        "expanded": wider,
+        "exact_count": precise,
+        "sample_regions": sorted({p["country"] for p in players if p.get("country")}),
         "rank": base["rank"],
         "count": len(players),
         "capacity": MAX_PEERS,
@@ -210,6 +173,15 @@ def _peer_result(base: dict, pool: list[dict], info: dict) -> dict:
     if len(players) < MIN_PEERS:
         return {**result, "reason": "insufficient"}
     return {**result, **compare(base, players, group=True)}
+
+
+def _preview_base(base: dict, top_plays: list[dict]) -> dict | None:
+    """Only compare like-sized top lists. A preview never becomes a cached reference."""
+    skills = compute_skills3(top_plays[:MIN_PLAYS])
+    if not skills or skills["sample"] != MIN_PLAYS:
+        return None
+    return {**base, "sample": MIN_PLAYS, "available": MIN_PLAYS,
+            "shares": skills["shares"], "pp": skills["pp"]}
 
 
 async def _online(
@@ -223,6 +195,7 @@ async def _online(
     info: dict,
     stop: threading.Event,
     notify: Notify,
+    top_plays: list[dict] | None = None,
 ) -> dict:
     group = req.kind == "peers"
     if group:
@@ -239,12 +212,21 @@ async def _online(
                 return {"reason": "cancelled"}
             db.upsert_user(user)
             base["rank"] = user["global_rank"]
-        pages, info["region"] = _ranking_pages(base["rank"], user)
-        info["online"] = bool(pages)
-        if not pages:
-            return _peer_result(base, pool, info)
+        pages, region = ranking_pages(base["rank"], user)
         notify("ranking", 0, 1)
-        people = await _candidates(client, base, pool, pages, info["region"], stop)
+        search = PeerSearch(client, base, stop)
+        candidates = await search.find(pages, region)
+        if stop.is_set():
+            return {"reason": "cancelled"}
+        info.update(searched=True, regions=search.regions, discovered=len(candidates))
+        if search.partial:
+            info["warning"] = "network"
+        fresh = {(p["id"], p["rank"]) for p in nearest(base, pool) if _fresh(p)}
+        people = [
+            p for p in candidates[:MAX_PEERS]
+            if (str(p["id"]), p["global_rank"]) not in fresh
+        ]
+        info["reused"] = min(MAX_PEERS, len(candidates)) - len(people)
     else:
         notify("profile", 0, 1)
         person = parse_user(await client.get_user(player_name(req.target)))
@@ -254,22 +236,63 @@ async def _online(
             return {**info, "reason": "self"}
         people = [person]
 
+    early_plays = {}
+    preview = None
+    if group and len(people) >= MIN_PEERS and len(nearest(base, pool)) < MIN_PEERS:
+        short_base = _preview_base(base, top_plays or [])
+        if short_base:
+            early = []
+            for index, person in enumerate(people[:MIN_PEERS], 1):
+                if stop.is_set():
+                    return {"reason": "cancelled"}
+                snapshot = _peer_result(base, pool, info)
+                notify("quick", index, MIN_PEERS, snapshot)
+                try:
+                    plays = await _best_plays(client, person)
+                    early_plays[person["id"]] = plays
+                    record = await _calculate(
+                        client, person, base["epoch"], stop, map_client, plays=plays[:MIN_PLAYS],
+                        minimum=MIN_PLAYS,
+                        map_progress=lambda done, total, i=index, s=snapshot: notify(
+                            "quick", i, MIN_PEERS, {**s, "maps": [done, total]}
+                        ),
+                    )
+                except OsuAuthError:
+                    raise
+                except OsuError:
+                    break
+                item = summarize(record) if record else None
+                if item and item["sample"] == MIN_PLAYS:
+                    early.append(item)
+            if len(early) >= MIN_PEERS:
+                preview = _peer_result(short_base, early, {**info, "preview_size": MIN_PLAYS})
     found = []
     problem = ""
+    skipped = 0
     for i, person in enumerate(people, 1):
         if stop.is_set():
             return {"reason": "cancelled"}
-        if group:
-            notify("calculate", i, len(people), _peer_result(base, found + pool, info))
-        else:
-            notify("calculate", i, len(people))
+        snapshot = _peer_result(base, found + pool, info) if group else None
+        if preview and snapshot["count"] < MIN_PEERS:
+            snapshot = preview
+        notify("calculate", i, len(people), snapshot)
+        if stop.is_set():
+            return {"reason": "cancelled"}
         try:
-            record = await _calculate(client, person, base["epoch"], stop, map_client)
+            record = await _calculate(
+                client, person, base["epoch"], stop, map_client,
+                plays=early_plays.pop(person["id"], None),
+                minimum=MIN_PLAYS if group else 1,
+                map_progress=lambda done, total, i=i, s=snapshot: notify(
+                    "calculate", i, len(people), {**(s or {}), "maps": [done, total]}
+                ),
+            )
         except OsuAuthError:
             raise
         except OsuNotFound:
             if not group:
                 raise
+            skipped += 1
             continue
         except OsuError:
             if not group:
@@ -278,14 +301,17 @@ async def _online(
             problem = "network"
             break
         item = summarize(record) if record else None
+        if group and (not item or not usable_peer(item)):
+            skipped += 1
+            continue
         if item and not stop.is_set():
             db.save_skill_reference(int(item["id"]), record)
             found.append(item)
 
     if group:
-        info["added"] = len(found)
-        if problem or (people and not found):
-            info["warning"] = problem or "missing_components"
+        info.update(added=len(found), skipped=skipped)
+        if problem:
+            info["warning"] = problem
         return _peer_result(base, found + pool, info)
     if not found:
         return {**info, "reason": "missing_components"}
@@ -308,7 +334,6 @@ async def comparison_result(
         return {"reason": "missing_components"}
     group = req.kind == "peers"
     user = _with_cached_rank(db, base, payload["user"])
-    pages, region = _ranking_pages(base["rank"], user)
     can_look_up = (
         base["source"] == "local"
         and not base["rank"]
@@ -316,11 +341,11 @@ async def comparison_result(
         and int(base["id"]) != DEMO_USER_ID
     )
     pool = _pool(db, base)
-    allow_online = base["scope"] == "official" and (not group or bool(pages) or can_look_up)
+    allow_online = base["scope"] == "official" and (not group or bool(base["rank"]) or can_look_up)
     result = {
         "kind": req.kind,
         "online": allow_online,
-        "region": region,
+        "searched": False,
         "demo": base["scope"] == "demo",
     }
     if not group:
@@ -347,7 +372,8 @@ async def comparison_result(
             # One small connection pool for the entire batch. Never send the API token
             # to the public map endpoint.
             with httpx.Client(limits=httpx.Limits(max_connections=3)) as maps:
-                return await _online(client, maps, db, req, base, pool, user, result, stop, notify)
+                return await _online(client, maps, db, req, base, pool, user, result, stop, notify,
+                                     payload.get("top_plays"))
         except OsuNotFound:
             return {**result, "reason": "not_found" if not group else "no_rank"}
         except OsuAuthError:

@@ -25,6 +25,9 @@ class AnalysisTask:
     started: float = field(default_factory=monotonic)
     job: dict = field(default_factory=dict)
     poll_failures: int = 0
+    live_query: str = ""
+    live_scroll: int = 0
+    live_anchor: int | None = None
 
     @property
     def finished(self) -> bool:

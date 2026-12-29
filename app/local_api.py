@@ -146,13 +146,13 @@ class LocalApi:
         self._spawn(worker)
         return {"job_id": job_id, "status": "queued", "demo": is_demo}
 
-    def start_local_import(self, player_id: int | None) -> dict:
+    def start_local_import(self, player_id: int | None, mode: str = "official") -> dict:
         # user_id stays NULL: local players are not rows in `users` (FK target).
         job_id = job_runner.create_local_job(self.db, player_id)
 
         def worker() -> None:
             try:
-                job_runner.run_local_import(self.db, job_id, player_id)
+                job_runner.run_local_import(self.db, job_id, player_id, mode)
             except Exception as exc:  # noqa: BLE001 - surface to the UI
                 log.exception("desktop local import job %s failed", job_id)
                 self.db.update_job(job_id, status="failed", error=str(exc), message="失败")

@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>osu! insight — 成绩与实力分析</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23ff66aa'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=20261229b">
-  <link rel="stylesheet" href="/static/profile.css?v=20261229b">
+  <link rel="stylesheet" href="/static/style.css?v=20261229c">
+  <link rel="stylesheet" href="/static/profile.css?v=20261229c">
+  <link rel="stylesheet" href="/static/live.css?v=20261229c">
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -64,6 +65,41 @@
       <span id="elapsed" class="muted"></span>
       <span class="tiny muted">返回主页后任务会继续，可随时查看进度。</span>
       <button class="ghost" id="background" type="button">后台运行</button>
+    </section>
+
+    <section id="live" class="hidden" aria-label="实时预览">
+      <div class="live-banner">
+        <div id="live-cover"></div>
+        <div id="live-avatar" class="portrait"></div>
+        <div class="live-about">
+          <div class="live-title"><h2 id="live-user"></h2><small id="live-badge"></small></div>
+          <div id="live-stats"></div>
+        </div>
+      </div>
+      <div class="live-grid">
+        <section class="card live-list">
+          <div class="live-head">
+            <h3>最佳成绩</h3><span id="live-count" class="tiny muted"></span>
+            <input type="search" id="live-search" autocomplete="off" aria-label="搜索谱面"
+              placeholder="搜索谱面、曲师、难度或 Mods" disabled>
+          </div>
+          <div id="live-wrap" tabindex="0" aria-label="已载入的成绩">
+            <table><thead><tr><th>#</th><th>谱面</th><th>Mods</th><th>准确率</th><th>pp</th></tr></thead>
+              <tbody id="live-rows"></tbody></table>
+            <p class="muted" id="live-empty"></p>
+          </div>
+        </section>
+        <aside class="live-extra">
+          <section class="card">
+            <div class="live-head"><h3>技能构成</h3><span id="live-sample" class="tiny muted" title="已计算技能分量的成绩数 / 本次已载入的成绩数"></span></div>
+            <div id="live-skills"></div>
+          </section>
+          <section class="card">
+            <div class="live-head"><h3>谱面标签</h3><span id="live-sets" class="tiny muted" title="已读取标签的谱面集 / 全部谱面集"></span></div>
+            <div id="live-tags"></div>
+          </section>
+        </aside>
+      </div>
     </section>
 
     <section id="error" class="error card hidden">
@@ -350,6 +386,15 @@
       <h3 id="setup-title">设置</h3>
       <button id="setup-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
     </header>
+    <label class="language-setting">
+      <span>界面语言</span>
+      <select id="ui-language" lang="mul">
+        <option value="system">跟随系统</option>
+        <option value="zh_CN" lang="zh-CN">简体中文</option>
+        <option value="zh_TW" lang="zh-TW">繁體中文</option>
+        <option value="en" lang="en">English</option>
+      </select>
+    </label>
     <header class="modal-head">
       <h4>在线玩家搜索 <span id="api-badge"></span></h4>
       <button type="button" class="inline" id="api-toggle" aria-controls="setup-form" aria-expanded="true">收起</button>
@@ -384,7 +429,9 @@
       <div id="setup-foot" class="tiny muted"></div>
     </section>
   </dialog>
-  <script src="/static/profile.js?v=20261229b"></script>
-  <script src="/static/app.js?v=20261229b"></script>
+  <script src="/static/ui.js?v=20261229c"></script>
+  <script src="/static/live.js?v=20261229c"></script>
+  <script src="/static/profile.js?v=20261229c"></script>
+  <script src="/static/app.js?v=20261229c"></script>
 </body>
 </html>

@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 LANGUAGES: list[tuple[str, str]] = [
+    ("system", "跟随系统"),
     ("zh_CN", "简体中文"),
     ("zh_TW", "繁體中文"),
     ("en", "English"),
@@ -54,6 +55,49 @@ _TW_PHRASES = {
 # English table for static UI strings (keys = zh_CN source strings)
 # ---------------------------------------------------------------------------
 EN: dict[str, str] = {
+    "搜索谱面或 Mods": "Search maps or mods",
+    "已计算技能分量的成绩数 / 本次已载入的成绩数": "Scores with skill components / scores loaded",
+    "已读取标签的谱面集 / 全部谱面集": "Beatmap sets checked for tags / all beatmap sets",
+    "读取本地成绩": "Loading local scores",
+    "正在读取本地数据库…": "Reading the local database…",
+    "正在合并 stable 成绩…": "Merging stable scores…",
+    "正在生成本地分析…": "Analyzing local scores…",
+    "正在核对公开成绩…": "Checking public scores…",
+    "正在保存本地结果…": "Saving local results…",
+    "正在整理本地谱面…": "Preparing local beatmaps…",
+    "lazer 原始记录 · 重算中": "lazer scores · Recalculating",
+    "上次结果 · 更新中": "Previous result · Updating",
+    "实时预览": "Live preview",
+    "最佳成绩": "Best scores",
+    "正在更新分析": "Updating analysis",
+    "正在读取最佳成绩…": "Fetching best scores…",
+    "正在读取标签…": "Fetching tags…",
+    "谱面标签": "Beatmap tags",
+    "正在补全谱面标签": "Finishing beatmap tags",
+    "跟随系统": "System default",
+    "Top 200 谱面标签": "Top 200 beatmap tags",
+    "共 {total} 张谱面，{tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。": "{tagged} of {total} maps have tags. Shares use all maps. Hover over a tag for its meaning.",
+    "正在生成前 20 张速览 · {i}/{n} 人": "Previewing top 20 · {i}/{n} players",
+    "谱面 {done}/{total}": "Beatmaps {done}/{total}",
+    "找到 {n} 位候选": "{n} candidates",
+    "前 20 张速览": "Top 20 preview",
+    "相近排名": "Nearby ranks",
+    "全球 #{rank}": "Global #{rank}",
+    "本机还没有同水平样本，尚未联网查找。": "No peers cached. Online search has not started.",
+    "本机有 {n} 位可比玩家，至少需要 3 位才能显示分布。": "{n} peers cached. At least 3 are needed for a distribution.",
+    "联网查找同水平玩家": "Find peers online",
+    "优先取全球名次最接近的 100 人，名次差不超过 1%。": "Pick up to 100 nearby players within 1% of your global rank. ",
+    "先用每人前 20 张谱面速览，再补全成绩。会下载缺失谱面，可随时停止。": "Preview the top 20 per player while full results load. Missing maps are downloaded. Stop at any time.",
+    "可查榜单内暂未找到相近名次。": "No nearby ranks found on the available leaderboards.",
+    "已查到 {n} 位候选，{valid} 位达到统计要求，至少需要 3 位。": "{valid} of {n} candidates qualify. At least 3 are needed.",
+    "每人至少需要 20 条可计算成绩，分量覆盖率不低于 80%。": "Each player needs at least 20 scores with 80% component coverage. ",
+    "当前按每人前 20 张谱面比较。": "Comparing each player’s top 20 maps. ",
+    "全球前后 50 名内有 {n} 人，其余样本的全球名次差不超过 1%。": "{n} within 50 places. All other global ranks are within 1%.",
+    "样本地区 {regions}": "Sample regions · {regions}",
+    "已查地区榜 {regions}": "Boards checked · {regions}",
+    "候选玩家的成绩未能完整读取，请检查网络后重试。": "Could not load all candidate scores. Check your connection and try again.",
+    "继续计算": "Continue",
+    "已停止，保留当前速览。": "Stopped. The preview is still available.",
     # Profile overview and comparisons
     "更新样本": "Refresh sample",
     "玩家": "Player",
@@ -463,7 +507,6 @@ EN: dict[str, str] = {
     "API 已配置": "API configured",
     "API 未配置": "API not configured",
     "加载中…": "Loading…",
-    "全球 #{rank}": "Global #{rank}",
     "算法 {epoch} · 限流 {rate}/min · {state}": "Algorithm {epoch} · rate limit {rate}/min · {state}",
     "bonus {bonus}（N≈{n}，按官方总分反推）": "bonus {bonus} (N≈{n}, derived from official pp)",
     "bonus {bonus}（按官方总分反推）": "bonus {bonus} (derived from official pp)",
@@ -507,6 +550,11 @@ EN_PATTERNS: list[tuple[str, str]] = [
     (r"^官方 pp 分量计算失败：(?P<detail>.*)$", "Official pp component computation failed: {detail}"),
     (r"^解析 (\d+) 张谱面（缺失并发下载）$", "Resolving {n} beatmaps (downloading missing ones)"),
     (r"^计算官方 pp 分量 (\d+) 条$", "Computing official pp components for {n} scores"),
+    (r"^补取难度属性 (\d+) 条$", "Fetching missing attributes for {n} scores"),
+    (r"^补取难度属性 (\d+)/(\d+)$", "Fetching missing attributes {a}/{b}"),
+    (r"^补全谱面标签 (\d+)/(\d+)$", "Loading tags {a}/{b}"),
+    (r"^补全谱面标签（(\d+) 个谱面集）…$", "Loading tags for {n} beatmap sets…"),
+    (r"^准备谱面 (\d+)/(\d+)$", "Preparing beatmaps {a}/{b}"),
     (r"^读取 (\d+) 张谱面$", "Fetching {n} beatmaps"),
     (r"^难度属性 (\d+)/(\d+)$", "Difficulty attributes {a}/{b}"),
     (r"^(\d+) 条成绩缺少难度属性，技能图的可信度下降。$", "{n} score(s) are missing difficulty attributes; the skill chart is less reliable."),
@@ -531,26 +579,46 @@ EN_PATTERNS: list[tuple[str, str]] = [
 _COMPILED_EN = [(re.compile(pattern), template) for pattern, template in EN_PATTERNS]
 
 
+def language_catalog(extra: dict[str, str]) -> dict:
+    """Expose the same backend messages and conversion rules to the browser."""
+    return {
+        "en": {**EN, **extra},
+        "patterns": [(pattern.replace("(?P<", "(?<"), text) for pattern, text in EN_PATTERNS],
+        "tw": _TW_CHAR_MAP,
+        "phrases": _TW_PHRASES,
+    }
+
+
 def current_language() -> str:
     return _current
+
+
+def resolve_language(code: str) -> str:
+    if code == "system":
+        from PySide6.QtCore import QLocale
+
+        system = QLocale.system()
+        code = next(iter(system.uiLanguages()), system.name())
+    parts = code.replace("_", "-").casefold().split("-")
+    if parts[0] == "zh":
+        if "hans" in parts:
+            return "zh_CN"
+        return "zh_TW" if ({"tw", "hk", "mo", "hant"} & set(parts)) else "zh_CN"
+    return "en"
 
 
 def language_name(code: str | None = None) -> str:
     wanted = code or _current
     for item_code, item_name in LANGUAGES:
         if item_code == wanted:
-            return item_name
+            return t(item_name) if wanted == "system" else item_name
     return _current
 
 
 def set_language(code: str) -> str:
     global _current
-    if code in _LANGUAGE_CODES:
-        _current = code
-    elif code in {"zh-tw", "zh_TW", "zh-Hant"}:
-        _current = "zh_TW"
-    elif code in {"en-US", "en_US"}:
-        _current = "en"
+    if code in _LANGUAGE_CODES or code.lower().startswith(("zh-", "en-", "zh_", "en_")):
+        _current = resolve_language(code)
     return _current
 
 
@@ -589,6 +657,8 @@ def t_dynamic(value: Any, **kwargs: Any) -> str:
     if value is None:
         return ""
     source = str(value)
+    if prefix := re.match(r"^(\d+/\d+ · )(.+)$", source):
+        return prefix[1] + t_dynamic(prefix[2], **kwargs)
     out = source
     if _current == "en":
         if source in EN:
@@ -597,7 +667,11 @@ def t_dynamic(value: Any, **kwargs: Any) -> str:
             for pattern, template in _COMPILED_EN:
                 match = pattern.match(source)
                 if match:
-                    out = _format(template, match.groupdict())
+                    groups = match.groups()
+                    values = dict(zip(("a", "b"), groups))
+                    if groups:
+                        values["n"] = groups[0]
+                    out = _format(template, {**values, **match.groupdict()})
                     break
     elif _current == "zh_TW":
         out = _tw_fallback(source)

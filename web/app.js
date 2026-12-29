@@ -70,11 +70,17 @@
     return body;
   }
 
+  const ui = createInterface({$, esc});
+  const {t, modIconsHtml} = ui;
   const profile = createProfile({
-    $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps,
+    $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps,
   });
 
+  const live = createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage: profile.remoteImage});
+
   function setView(view) {
+    ui.hideTip();
+    if (view !== "loading") $("#live").classList.add("hidden");
     if (state.view === "dashboard" && view !== "dashboard") state.scroll = window.scrollY;
     state.view = view;
     for (const id of ["home", "loading", "error", "dashboard"]) {
@@ -96,9 +102,10 @@
     setView("error");
     if (!details && (message.length > 220 || message.includes("\n"))) {
       details = message;
-      message = "请展开错误详情，检查数据后重试。";
+      message = t("请展开错误详情，检查数据后重试。");
     }
-    $("#error-msg").textContent = message;
+    state.errorText = message;
+    $("#error-msg").textContent = t(message);
     $("#error-details").classList.toggle("hidden", !details);
     $("#error-details").open = false;
     $("#error-details pre").textContent = details || "";
@@ -114,7 +121,8 @@
   let toastTimer = null;
   function toast(message) {
     const el = $("#toast");
-    el.textContent = message;
+    el.dataset.source = message;
+    el.textContent = t(message);
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
@@ -124,12 +132,13 @@
     state.pendingSearch = resume;
     const configured = state.meta?.api_configured;
     const hint = $("#home-hint");
-    hint.textContent = message || (configured
-      ? "已绑定 osu! API，可直接搜索玩家。"
-      : "在线搜索需要绑定 osu! API。本地分析和演示可直接使用。");
+    state.hintText = message;
+    hint.textContent = t(message) || (configured
+      ? t("已绑定 osu! API，可直接搜索玩家。")
+      : t("在线搜索需要绑定 osu! API。本地分析和演示可直接使用。"));
     hint.classList.toggle("setup-err", Boolean(message));
     $("#setup-link").classList.toggle("hidden", Boolean(configured));
-    $("#setup-link").textContent = resume ? "绑定并继续" : "绑定 API";
+    $("#setup-link").textContent = resume ? t("绑定并继续") : t("绑定 API");
   }
 
   async function checkSetup() {
@@ -137,22 +146,22 @@
     try {
       const status = await api("/api/v1/setup");
       if (!dialog.open) return;
-      $("#api-badge").textContent = status.api_configured ? "已绑定" : "未绑定";
+      $("#api-badge").textContent = status.api_configured ? t("已绑定") : t("未绑定");
       $("#api-badge").className = "setup-badge " + (status.api_configured ? "ok" : "warn");
       const rows = [
         ["lazer Realm", status.lazer.path, status.lazer.available],
         ["stable scores.db", status.stable.path, status.stable.available],
-        ["官方 pp 引擎", status.engine_ready ? "就绪" : "不可用", status.engine_ready],
+        [t("官方 pp 引擎"), status.engine_ready ? t("就绪") : t("不可用"), status.engine_ready],
       ];
       $("#setup-status").innerHTML = rows.map(([label, text, ok]) => `
         <div class="setup-row">
           <span class="setup-row-label">${esc(label)}</span>
           <span class="setup-row-text">${esc(text)}</span>
-          <span class="setup-badge ${ok ? "ok" : "warn"}">${ok ? "OK" : "未就绪"}</span>
+          <span class="setup-badge ${ok ? "ok" : "warn"}">${ok ? "OK" : t("未就绪")}</span>
         </div>`).join("");
       $("#setup-foot").textContent =
-        `版本 ${status.version} · 算法 ${status.algorithm_epoch} · 限流 ${status.rate_limit_per_minute}/min\n` +
-        `配置文件 ${status.settings_file}`;
+        t`版本 ${status.version} · 算法 ${status.algorithm_epoch} · 限流 ${status.rate_limit_per_minute}/min\n` +
+        t`配置文件 ${status.settings_file}`;
     } catch (error) {
       $("#setup-status").textContent = error.message;
     }
@@ -160,7 +169,7 @@
 
   function showCredentials(show) {
     $("#setup-form").classList.toggle("hidden", !show);
-    $("#api-toggle").textContent = show ? "收起" : state.meta?.api_configured ? "更换凭据" : "绑定 API";
+    $("#api-toggle").textContent = show ? t("收起") : state.meta?.api_configured ? t("更换凭据") : t("绑定 API");
     $("#api-toggle").setAttribute("aria-expanded", String(show));
     $("#setup-api-msg").textContent = "";
     if (!show) $("#setup-client-secret").value = "";
@@ -190,7 +199,7 @@
     for (const control of document.querySelectorAll("#setup-form input, #setup-form button, #setup-close, #api-toggle")) {
       control.disabled = busy;
     }
-    $("#setup-test").textContent = busy ? "验证中…" : "保存并测试";
+    $("#setup-test").textContent = busy ? t("验证中…") : t("保存并测试");
   }
 
   async function bindApiCredentials(event) {
@@ -202,13 +211,13 @@
     const clientSecret = secret.value.trim();
     const msg = $("#setup-api-msg");
     if (!/^\d+$/.test(clientId) || !clientSecret) {
-      msg.textContent = !/^\d+$/.test(clientId) ? "请输入数字 Client ID。" : "请填写 Client Secret。";
+      msg.textContent = !/^\d+$/.test(clientId) ? t("请输入数字 Client ID。") : t("请填写 Client Secret。");
       msg.className = "tiny setup-err";
       (!/^\d+$/.test(clientId) ? id : secret).focus();
       return;
     }
     setBinding(true);
-    msg.textContent = "正在向 osu! API 验证凭据…";
+    msg.textContent = t("正在向 osu! API 验证凭据…");
     msg.className = "tiny muted";
     try {
       await api("/api/v1/setup/api", {
@@ -217,7 +226,7 @@
         body: JSON.stringify({ client_id: clientId, client_secret: clientSecret }),
       });
     } catch (error) {
-      msg.textContent = `绑定失败：${error.message}`;
+      msg.textContent = t`绑定失败：${error.message}`;
       msg.className = "tiny setup-err";
       setBinding(false);
       secret.focus();
@@ -283,7 +292,7 @@
       p.id
     )));
     if (state.localPlayers.some(p => String(p.id) === state.localPlayer)) select.value = state.localPlayer;
-    if (state.localPlayers.length) select.add(new Option("重新扫描所有玩家…", "scan"));
+    if (state.localPlayers.length) select.add(new Option(t("重新扫描所有玩家…"), "scan"));
     select.classList.toggle("hidden", !state.localPlayers.length);
   }
 
@@ -298,10 +307,11 @@
     const area = $("#activity");
     const entries = new Map();
     for (const task of [...state.tasks.values()].reverse()) {
-      const status = task.error ? "查看错误" : task.result ? "查看结果" : `查看进度  ${taskTime(task)}`;
-      entries.set(task.key, [`${task.subject} · ${status}`, () => openTask(task)]);
+      const status = task.error ? t("查看错误") : task.result ? t("查看结果") : t`查看进度  ${taskTime(task)}`;
+      const subject = task.title && task.subject === "本地成绩" ? t(task.subject) : task.subject;
+      entries.set(task.key, [`${subject} · ${status}`, () => openTask(task)]);
     }
-    if (state.data) entries.set("previous", [`继续查看 ${state.current.user}`, resumeResults]);
+    if (state.data) entries.set("previous", [t`继续查看 ${state.current.user}`, resumeResults]);
     for (const item of [...area.children]) {
       if (!entries.has(item.dataset.key)) item.remove();
     }
@@ -324,9 +334,11 @@
   function showProgress(task) {
     const {progress, message, status} = task.job || {};
     const pct = Math.round(Math.max(0, Math.min(100, Number(progress || 0) * 100)));
-    const busy = task.key === "local" || !pct;
-    $("#loading-title").textContent = task.title;
-    $("#loading-msg").textContent = message || STATUS_TEXT[status] || "准备中";
+    live.render(task);
+    const busy = !pct;
+    $("#loading-title").textContent = task.preview ? t("正在更新分析") :
+      t(task.title) || t`正在分析玩家 ${task.subject}`;
+    $("#loading-msg").textContent = t(message || STATUS_TEXT[status] || "准备中");
     $("#elapsed").textContent = (busy ? "" : `${pct}% · `) + taskTime(task);
     $(".progress").classList.toggle("busy", busy);
     if (busy) $(".progress").removeAttribute("aria-valuenow");
@@ -345,6 +357,7 @@
       return;
     }
     state.active = null;
+    live.leave(task);
     if (!task.pollId || !task.error) state.tasks.delete(task.key);
     if (task.error) {
       showError(task.error, task);
@@ -355,7 +368,7 @@
     state.scroll = 0;
     state.sortKey = "pp";
     state.sortDir = -1;
-    $("#map-search").value = "";
+    $("#map-search").value = task.liveQuery || "";
     render(data);
     if (state.current.kind === "local") {
       state.localMode = state.current.mode;
@@ -364,6 +377,14 @@
       state.resultHash = playerHash(state.current.user);
     }
     navigate(state.resultHash, true);
+    if (task.liveQuery || task.liveAnchor || task.liveFocus) {
+      jump("top-plays");
+      const anchor = [...$("#top-table").rows].find(row =>
+        !row.classList.contains("hidden") && row.dataset.id === task.liveAnchor);
+      const wrap = $("#top-plays .table-wrap");
+      if (anchor) wrap.scrollTop = anchor.offsetTop - $("thead", wrap).offsetHeight;
+      if (task.liveFocus) $("#map-search").focus({preventScroll:true});
+    }
     updateSections();
   }
 
@@ -397,19 +418,28 @@
   }
 
   async function pollJob(task, jobId) {
-    if (!jobId) throw new Error("找不到分析任务，请重试。");
+    if (!jobId) throw new Error(t("找不到分析任务，请重试。"));
     task.pollId = jobId;
     let failures = 0;
     while (true) {
       try {
-        task.job = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+        const since = task.preview?.revision ? `?since=${task.preview.revision}` : "";
+        task.job = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}${since}`);
+        if (task.job.preview) {
+          // JSON decoding creates a new object even if only counts changed.
+          const prior = task.preview?.user;
+          if (prior && JSON.stringify(prior) === JSON.stringify(task.job.preview.user)) {
+            task.job.preview.user = prior;
+          }
+          task.preview = task.job.preview;
+        }
         failures = 0;
       } catch (error) {
         if (error.status === 404) {
           task.pollId = null;
           throw error;
         }
-        if (++failures >= 3) throw new Error("暂时无法读取进度。重试会重新连接已有任务。");
+        if (++failures >= 3) throw new Error(t("暂时无法读取进度。重试会重新连接已有任务。"));
         task.job = {message: "暂时无法读取进度，正在重连…"};
       }
       if (state.active === task) showProgress(task);
@@ -420,9 +450,9 @@
           task.details = task.job.error;
           throw new Error(task.job.message);
         }
-        throw new Error(task.job.error || "分析失败");
+        throw new Error(task.job.error || t("分析失败"));
       }
-      await new Promise(resolve => setTimeout(resolve, 750));
+      await new Promise(resolve => setTimeout(resolve, task.preview ? 600 : 350));
     }
   }
 
@@ -449,7 +479,7 @@
     homeHint();
     return runTask({
       key: demo ? "demo" : `api:${user.toLowerCase()}`,
-      title: `正在分析玩家 ${user}`, subject: user, hash: playerHash(user),
+      subject: user, hash: playerHash(user),
       retry: () => analyze(user, refresh), settings: !demo,
     }, async task => {
       const response = task.pollId ? {job_id: task.pollId} : await api(
@@ -482,21 +512,21 @@
         }
         if (plan.cached) task.cache = () => loadLocal(mode, player);
         if (plan.problem === "missing_realm") {
-          throw new Error("未找到 client.realm。请在桌面设置里选择 lazer 数据目录，或先登录 osu!lazer 并游玩。");
+          throw new Error(t("未找到 client.realm。请在桌面设置里选择 lazer 数据目录，或先登录 osu!lazer 并游玩。"));
         }
         if (plan.problem === "missing_engine") {
-          throw new Error("未找到官方 pp 引擎。请使用完整桌面包，或先构建 osu-pp-bridge。");
+          throw new Error(t("未找到官方 pp 引擎。请使用完整桌面包，或先构建 osu-pp-bridge。"));
         }
         const endpoint = player != null && !plan.rescan
           ? `/api/v1/local/${encodeURIComponent(player)}/recompute` : "/api/v1/local/import";
-        const response = await api(endpoint, {method: "POST"});
+        const response = await api(`${endpoint}?mode=${mode}`, {method: "POST"});
         task.pollId = response.job_id;
       }
       await pollJob(task, task.pollId);
       await loadMeta();
       const previous = String(player ?? state.localPlayer);
       const resolved = state.localPlayers.find(p => String(p.id) === previous)?.id ?? state.localPlayers[0]?.id;
-      if (resolved == null) throw new Error("未找到本地玩家，请先在 osu!lazer 登录并游玩。");
+      if (resolved == null) throw new Error(t("未找到本地玩家，请先在 osu!lazer 登录并游玩。"));
       params.set("player", resolved);
       return api(`/api/v1/local?${params}`);
     });
@@ -549,7 +579,7 @@
     for (const play of data.score_index || data.top_plays || []) {
       const text = String(play.mods || "").toUpperCase();
       if (!text || text === "NM") continue;
-      const parts = text.match(/[A-Z]{2}/g) || [];
+      const parts = ui.parts(text);
       const buckets = new Set(parts.map(part => ["DT", "NC"].includes(part) ? "DT(NC)" : part));
       for (const bucket of buckets) counts.set(bucket, (counts.get(bucket) || 0) + 1);
     }
@@ -558,28 +588,18 @@
       .map(([id, count]) => ({ id, count }));
   }
 
-  function modIconsHtml(id) {
-    // DT(NC) is a merged bucket: show the icons of both speed mods.
-    const icons = String(id) === "DT(NC)" ? ["DT", "NC"] : [String(id)];
-    return icons
-      .map(
-        (acronym) =>
-          `<img class="mod-icon" src="/static/icons/mods/${encodeURIComponent(acronym)}.png" alt="" loading="lazy" onerror="this.remove()">`
-      )
-      .join("");
-  }
-
   function modRowHtml(option) {
+    const label = esc(option.id);
     return `
       <div class="mod-row" data-mod="${esc(option.id)}">
-        <span class="mod-name"><span class="mod-abbr">${esc(option.id)}</span>${modIconsHtml(option.id)}</span>
+        <span class="mod-name">${modIconsHtml(option.id)}</span>
         <span class="mod-count">${option.count}</span>
-        <label class="mod-pick in" title="只统计包含 ${esc(option.id)} 的成绩">
-          <input type="checkbox" data-kind="in" value="${esc(option.id)}" aria-label="包含 ${esc(option.id)}">
+        <label class="mod-pick in" title="${t`只统计包含 ${label} 的成绩`}">
+          <input type="checkbox" data-kind="in" value="${esc(option.id)}" aria-label="${t`包含 ${label}`}">
           <span>✓</span>
         </label>
-        <label class="mod-pick out" title="只统计不包含 ${esc(option.id)} 的成绩">
-          <input type="checkbox" data-kind="out" value="${esc(option.id)}" aria-label="不包含 ${esc(option.id)}">
+        <label class="mod-pick out" title="${t`只统计不包含 ${label} 的成绩`}">
+          <input type="checkbox" data-kind="out" value="${esc(option.id)}" aria-label="${t`不包含 ${label}`}">
           <span>✗</span>
         </label>
       </div>`;
@@ -591,7 +611,7 @@
     const saved = state.modSelection;
     $("#mod-options").innerHTML = options.length
       ? options.map(modRowHtml).join("")
-      : '<span class="muted tiny">当前没有可选模组，仍可按平台筛选。</span>';
+      : `<span class="muted tiny">${t("当前没有可选模组，仍可按平台筛选。")}</span>`;
     for (const input of document.querySelectorAll("#mod-options input")) {
       const list = input.dataset.kind === "in" ? saved.include : saved.exclude;
       if (list.includes(input.value)) {
@@ -609,7 +629,7 @@
     counts.all = Number(counts.stable || 0) + Number(counts.lazer || 0);
     for (const option of document.querySelectorAll('[name="platform"]')) {
       const key = option.value;
-      const name = key === "all" ? "全部" : `仅 ${key}`;
+      const name = key === "all" ? t("全部") : t`仅 ${key}`;
       option.nextElementSibling.textContent = `${name} (${fmtInt(counts[key] || 0)})`;
       option.disabled = key !== "all" && !counts[key];
       option.checked = key === (counts[saved.platform] ? saved.platform : "all");
@@ -628,7 +648,7 @@
 
   function setFilterBusy(busy) {
     $("#mod-fields").disabled = $("#mod-clear").disabled = $("#mod-apply").disabled = busy;
-    $("#mod-apply").textContent = busy ? "筛选中…" : "应用筛选";
+    $("#mod-apply").textContent = busy ? t("筛选中…") : t("应用筛选");
   }
 
   function closeModModal() {
@@ -683,12 +703,12 @@
       if (state.modRequest !== request || state.data !== source) return;
       renderModResult(result);
       state.modSelection = selection;
-      $("#mod-filter-btn").textContent = "编辑筛选";
+      $("#mod-filter-btn").textContent = t("编辑筛选");
       closeModModal();
       jump("mod-result-card");
     } catch (error) {
       if (request.signal.aborted) return;
-      $("#mod-hint").textContent = `筛选失败，请重试。${error.message}`;
+      $("#mod-hint").textContent = t`筛选失败，请重试。${error.message}`;
     } finally {
       if (state.modRequest === request) {
         state.modRequest = null;
@@ -698,8 +718,9 @@
   }
 
   function clearModResult() {
+    state.modResult = null;
     state.modSelection = { include: [], exclude: [], platform: "all" };
-    $("#mod-filter-btn").textContent = "筛选成绩";
+    $("#mod-filter-btn").textContent = t("筛选成绩");
     $("#mod-result-card").classList.add("hidden");
     $('[data-target="mod-result-card"]').classList.add("hidden");
     updatePicker();
@@ -710,6 +731,7 @@
   }
 
   function renderModResult(result) {
+    state.modResult = result;
     const card = $("#mod-result-card");
     card.classList.remove("hidden");
     $('[data-target="mod-result-card"]').classList.remove("hidden");
@@ -722,13 +744,13 @@
     const platform = result.platform || "all";
 
     const chips = [];
-    for (const mod of include) chips.push(`<span class="pill dt">含 ${esc(mod)}${modIconsHtml(mod)}</span>`);
-    for (const mod of exclude) chips.push(`<span class="pill off">不含 ${esc(mod)}${modIconsHtml(mod)}</span>`);
+    for (const mod of include) chips.push(`<span class="pill dt">${t("含")} ${modIconsHtml(mod)}</span>`);
+    for (const mod of exclude) chips.push(`<span class="pill off">${t("不含")} ${modIconsHtml(mod)}</span>`);
     if (platform !== "all") {
       const cls = platform === "stable" ? "plat-stable" : "plat-lazer";
       chips.push(`<span class="pill ${cls}">${esc(platform)}</span>`);
     }
-    if (!chips.length) chips.push('<span class="pill ok">全部成绩</span>');
+    if (!chips.length) chips.push(`<span class="pill ok">${t("全部成绩")}</span>`);
     $("#mod-result-chips").innerHTML = chips.join("");
 
     const item = (label, value, sub) => `
@@ -739,16 +761,16 @@
       </div>`;
 
     $("#mod-result-metrics").innerHTML = [
-      item("筛选后表现分", fmtPp(pp.total), `${fmtPp(pp.weighted)} + ${fmtPp(pp.bonus)} bonus`),
-      item("加权和（每图最佳）", fmtPp(pp.weighted), `${counts.used ?? 0} 条计入`),
-      item("匹配成绩", fmtInt(counts.matched), `共 ${fmtInt(counts.scores)} 条`),
-      item("唯一谱面", fmtInt(counts.unique_maps), "去重后"),
+      item(t("筛选后表现分"), fmtPp(pp.total), `${fmtPp(pp.weighted)} + ${fmtPp(pp.bonus)} bonus`),
+      item(t("加权和（每图最佳）"), fmtPp(pp.weighted), t`${counts.used ?? 0} 条计入`),
+      item(t("匹配成绩"), fmtInt(counts.matched), t`共 ${fmtInt(counts.scores)} 条`),
+      item(t("唯一谱面"), fmtInt(counts.unique_maps), t("去重后")),
     ].join("");
 
-    const scope = state.data.meta?.demo ? "演示成绩"
-      : result.scope === "all-scored" ? "本地计分成绩"
-      : result.scope === "extended" ? "官方最佳成绩" : "已缓存的最佳成绩";
-    $("#mod-result-note").textContent = `基于${scope}，每张谱面只取最高 pp。筛选仅影响本表。`;
+    const scope = state.data.meta?.demo ? t("演示成绩")
+      : result.scope === "all-scored" ? t("本地计分成绩")
+      : result.scope === "extended" ? t("官方最佳成绩") : t("已缓存的最佳成绩");
+    $("#mod-result-note").textContent = t`基于${scope}，每张谱面只取最高 pp。筛选仅影响本表。`;
 
     const rows = result.top_plays || [];
     $("#mod-result-table").innerHTML = rows.length
@@ -769,7 +791,7 @@
               </td>
               <td><span class="pill ${platClass}">${esc(plat)}</span></td>
               <td class="num">${play.sr != null ? Number(play.sr).toFixed(2) : "—"}★</td>
-              <td><span class="pill ${play.mods === "NM" ? "nm" : ""}">${esc(play.mods || "NM")}</span></td>
+              <td>${modIconsHtml(play.mods)}</td>
               <td class="num ${accClass}">${play.acc != null ? Number(play.acc).toFixed(2) + "%" : "—"}</td>
               <td class="num pp-cell">${fmtPp(play.pp)}</td>
               <td class="num">${Math.round((play.weight || 0) * 100)}%</td>
@@ -777,12 +799,14 @@
             </tr>`;
           })
           .join("")
-      : '<tr><td colspan="9" class="muted">没有符合筛选条件的成绩</td></tr>';
+      : `<tr><td colspan="9" class="muted">${t("没有符合筛选条件的成绩")}</td></tr>`;
   }
 
-  function render(data) {
-    setView("dashboard");
-    clearModResult();
+  function render(data, relabel = false) {
+    if (!relabel) {
+      setView("dashboard");
+      clearModResult();
+    }
     const isLocal = Boolean(data.meta?.local || data.meta?.source === "local-lazer");
     state.current = {
       kind: data.meta?.demo
@@ -795,7 +819,8 @@
       player: String(data.meta?.player?.id ?? state.localPlayer ?? ""),
     };
     const breakdown = prepareSkills3(data.skills3 || null, data);
-    profile.render(data, state.current, breakdown);
+    if (relabel) profile.relabel(breakdown);
+    else profile.render(data, state.current, breakdown);
     renderSkills3(breakdown);
     renderMods(data.mods || [], data.mods_breakdown || []);
     renderTags(data);
@@ -841,21 +866,25 @@
       );
       const notCounted = Math.max(0, totalScores - scoredCount);
       $("#local-banner-text").textContent =
-        `lazer ${fmtInt(lazerN)} + stable ${fmtInt(stableN)} · 计分 ${fmtInt(scoredCount)} · ${fmtInt(notCounted)} 不计`;
+        t`lazer ${fmtInt(lazerN)} + stable ${fmtInt(stableN)} · 计分 ${fmtInt(scoredCount)} · ${fmtInt(notCounted)} 不计`;
       for (const button of document.querySelectorAll("#local-mode button")) {
         button.classList.toggle("active", button.dataset.mode === mode);
         button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
       }
     }
 
-    $("#reconcile-panel").classList.add("hidden");
-    state.reconcile = null;
-    if (!isLocal && !data.meta?.demo) loadReconcile(data);
+    if (!relabel) {
+      $("#reconcile-panel").classList.add("hidden");
+      state.reconcile = null;
+      if (!isLocal && !data.meta?.demo) loadReconcile(data);
+    } else if (state.reconcile) {
+      renderReconcile(state.reconcile);
+    }
     const m = data.meta || {};
     $("#footnote").textContent =
-      `生成于 ${m.generated_at || "—"} · 算法 epoch ${m.algorithm_epoch || "—"} · ` +
-      `引擎 ${m.engine_version || "—"} · 有效成绩 ${m.score_count ?? "—"} 条 · ` +
-      `属性覆盖 ${Math.round((m.attribute_coverage || 0) * 100)}%`;
+      t`生成于 ${m.generated_at || "—"} · 算法 epoch ${m.algorithm_epoch || "—"} · ` +
+      t`引擎 ${m.engine_version || "—"} · 有效成绩 ${m.score_count ?? "—"} 条 · ` +
+      t`属性覆盖 ${Math.round((m.attribute_coverage || 0) * 100)}%`;
   }
 
   function computeSkills3FromReport(rows) {
@@ -933,9 +962,9 @@
     const legend = $("#skill3-legend");
     const note = $("#skill3-note");
     if (!skills?.shares) {
-      box.innerHTML = '<div class="muted">暂无官方 pp 分量</div>';
+      box.innerHTML = `<div class="muted">${t("暂无官方 pp 分量")}</div>`;
       legend.innerHTML = "";
-      note.textContent = "需要官方引擎的 pp_aim / pp_speed / pp_reading 才能生成三元图。";
+      note.textContent = t("需要官方引擎的 pp_aim / pp_speed / pp_reading 才能生成三元图。");
       return;
     }
 
@@ -954,7 +983,7 @@
       shares.aim * vertices.aim[0] + shares.speed * vertices.speed[0] + shares.reading * vertices.reading[0],
       shares.aim * vertices.aim[1] + shares.speed * vertices.speed[1] + shares.reading * vertices.reading[1],
     ];
-    const names = {aim:"瞄准", speed:"速度", reading:"读图"};
+    const names = {aim:t("瞄准"), speed:t("速度"), reading:t("读图")};
     const pct = (value) => `${Math.round(value * 100)}%`;
 
     const grid = [];
@@ -976,7 +1005,7 @@
       <text x="${x}" y="${y + 15}" text-anchor="${anchor}" class="vertex-pct" fill="var(--${text.toLowerCase()})">${pct(pctValue)}</text>`;
 
     box.innerHTML = `
-      <svg viewBox="0 0 360 290" role="img" aria-label="Aim Speed Reading 三元技能图">
+      <svg viewBox="0 0 360 290" role="img" aria-label="${t("Aim Speed Reading 三元技能图")}">
         <polygon points="${vertices.aim.join(",")} ${vertices.speed.join(",")} ${vertices.reading.join(",")}"
           fill="rgba(255,102,170,0.055)" stroke="var(--aim)" stroke-opacity=".65" stroke-width="1.5"/>
         ${grid.join("")}
@@ -996,11 +1025,11 @@
       return `<div class="item ${axis}"><span>${name}</span>
         <strong>${(shares[axis]*100).toFixed(2)}%</strong><span>${value}</span></div>`;
     });
-    items.push(`<div class="item extras"><span>准确率分量</span>
+    items.push(`<div class="item extras"><span>${t("准确率分量")}</span>
       <strong>${fmtPp(skills.accuracy_pp)} pp</strong></div>`);
     legend.innerHTML = items.join("");
-    note.textContent = `按 ${skills.sample ?? "—"} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。` +
-      (skills.proxy ? "演示使用合成成绩。" : "");
+    note.textContent = t`按 ${skills.sample ?? "—"} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。` +
+      (skills.proxy ? t("演示使用合成成绩。") : "");
   }
 
   function renderTags(data) {
@@ -1022,22 +1051,8 @@
       const share = Number.isFinite(count) && base > 0 ? count / base : Number(item.share) || 0;
       return { tag: item.tag, share };
     });
-    const max = Math.max(...rows.map((item) => item.share) || 0, 0.001);
-    container.innerHTML = rows
-      .map((item) => {
-        const width = Math.max(2, (item.share / max) * 100);
-        return `
-        <div class="tag-row">
-          <span class="tag-name" title="${esc(item.tag)}">${esc(item.tag)}</span>
-          <span class="tag-track"><span class="tag-fill" style="width:${width.toFixed(1)}%"></span></span>
-          <span class="tag-value">${Math.round(item.share * 100)}%</span>
-        </div>`;
-      })
-      .join("");
-
-    $("#tag-note").textContent =
-      `Top200 ${total} 张图 · 含 related_tags ${tagged} 张；` +
-      `占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。`;
+    container.innerHTML = ui.tagBars(rows);
+    $("#tag-note").textContent = t`共 ${total} 张谱面，${tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。`;
   }
 
   function rankHistoryPairs(data) {
@@ -1060,7 +1075,7 @@
   function renderDistribution(values, container, unit = "") {
     const numbers = values.map(Number).filter((v) => Number.isFinite(v));
     if (!numbers.length) {
-      container.innerHTML = '<p class="muted tiny">无数据</p>';
+      container.innerHTML = `<p class="muted tiny">${t("无数据")}</p>`;
       return;
     }
 
@@ -1143,7 +1158,7 @@
       <line x1="${medianX.toFixed(1)}" y1="${padT}" x2="${medianX.toFixed(1)}" y2="${padT + plotH}"
         stroke="#ffb86b" stroke-width="1.5" stroke-dasharray="4 3"/>
       <text x="${medianLabelX.toFixed(1)}" y="${padT + plotH - 5}" text-anchor="${medianAnchor}"
-        fill="#ffb86b" font-size="11" font-weight="700" ${halo}>中位数 ${median.toFixed(1)}${unit}</text>`;
+        fill="#ffb86b" font-size="11" font-weight="700" ${halo}>${t("中位数")} ${median.toFixed(1)}${unit}</text>`;
 
     const peakPct = Math.max(...percentages);
     const peakIndex = percentages.indexOf(peakPct);
@@ -1157,11 +1172,11 @@
         fill="#ff66aa" stroke="#fff" stroke-width="1.4"/>
       <text x="${peakLabelX.toFixed(1)}" y="${peakLabelY.toFixed(1)}" text-anchor="middle"
         fill="#ff66aa" font-size="11" font-weight="700" ${halo}
-      >峰值 ${peakValue.toFixed(1)}${unit} · ${peakPct.toFixed(1)}%</text>`;
+      >${t("峰值")} ${peakValue.toFixed(1)}${unit} · ${peakPct.toFixed(1)}%</text>`;
 
     container.innerHTML = `
       <div class="chart-tip hidden"></div>
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${unit} 分布曲线">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${t`${unit} 分布曲线`}">
         ${yGrid}${xGrid}
         <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#343849" stroke-width="1"/>
         <path d="${areaPath}" fill="rgba(102,204,255,0.13)"/>
@@ -1215,7 +1230,7 @@
 
   function renderBars(container, items, labelKey, valueKey) {
     if (!items.length) {
-      container.innerHTML = '<p class="muted tiny">无数据</p>';
+      container.innerHTML = `<p class="muted tiny">${t("无数据")}</p>`;
       return;
     }
     const max = Math.max(...items.map((item) => Number(item[valueKey]) || 0), 0.001);
@@ -1223,7 +1238,7 @@
       .map(
         (item) => `
         <div class="bar-row">
-          <span class="bar-label">${esc(item[labelKey])}</span>
+          <span class="bar-label">${modIconsHtml(item[labelKey])}</span>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, ((Number(item[valueKey]) || 0) / max) * 100)}%"></div></div>
           <span class="bar-value">${Math.round((Number(item[valueKey]) || 0) * 100)}%</span>
         </div>`
@@ -1260,7 +1275,7 @@
       .filter((value) => Number.isFinite(value));
     const max = diffs.length ? Math.max(...diffs) : 0;
     if (max > 0.1) {
-      note.textContent = `重算 pp 与官方 pp 存在明显差异：最大 |Δ| ${max.toFixed(2)} pp（${diffs.length} 条有官方值）。`;
+      note.textContent = t`重算 pp 与官方 pp 存在明显差异：最大 |Δ| ${max.toFixed(2)} pp（${diffs.length} 条有官方值）。`;
       note.classList.remove("hidden");
     } else {
       note.textContent = "";
@@ -1311,7 +1326,6 @@
     tbody.innerHTML = sorted
       .map((p) => {
         const mods = p.mods || "NM";
-        const modClass = mods === "NM" ? "nm" : mods.includes("DT") || mods.includes("NC") ? "dt" : "";
         const accClass = p.acc >= 99 ? "acc-good" : p.acc >= 97 ? "acc-mid" : "";
         const combo =
           p.combo && p.max_combo
@@ -1326,8 +1340,8 @@
             ? `<a class="map-title" href="https://osu.ppy.sh/b/${p.beatmap_id}" target="_blank" rel="noreferrer">${esc(p.title)}</a>`
             : `<span class="map-title">${esc(p.title)}</span>`;
 
-        const search = [p.title, p.artist, p.version, p.beatmap_id, mods, platform].join(" ").toLowerCase();
-        return `<tr data-position="${esc(p.position)}" data-search="${esc(search)}">
+        const search = ui.searchText({...p, platform});
+        return `<tr data-position="${esc(p.position)}" data-id="${esc(p.beatmap_id)}" data-search="${esc(search)}">
           <td class="num">${esc(p.position)}</td>
           <td>
             ${mapTitle}
@@ -1335,7 +1349,7 @@
           </td>
           <td><span class="pill ${platformClass}">${esc(platform)}</span></td>
           <td class="num">${p.sr != null ? Number(p.sr).toFixed(2) : "—"}★</td>
-          <td><span class="pill ${modClass}">${esc(mods)}</span></td>
+          <td>${modIconsHtml(mods)}</td>
           <td class="num ${accClass}">${p.acc != null ? Number(p.acc).toFixed(2) + "%" : "—"}</td>
           <td class="num pp-cell">${totalPp != null ? Math.round(totalPp) : "—"}</td>
           <td class="num">${component(p.pp_aim)}</td>
@@ -1385,7 +1399,10 @@
         skills3.bonus_pp = data.career?.bonus_pp ?? 0;
         renderSkills3(skills3);
       }
+      const table = $("#top-plays .table-wrap");
+      const top = table.scrollTop;
       renderTopPlays(data.top_plays || []);
+      table.scrollTop = top;
       renderReconcile(report);
     } catch {
       if (state.data !== data) return;
@@ -1416,14 +1433,14 @@
       </div>`;
 
     $("#reconcile-summary").innerHTML = [
-      item("对账成绩", `${matched}/${count}`, "API 成绩"),
+      item(t("对账成绩"), `${matched}/${count}`, t("API 成绩")),
       item("≤ 0.1 pp", within, "matched"),
-      item("中位 |Δ|", median == null ? "—" : Number(median).toFixed(2), "pp"),
-      item("最大 |Δ|", maximum == null ? "—" : Number(maximum).toFixed(2), "pp"),
+      item(t("中位 |Δ|"), median == null ? "—" : Number(median).toFixed(2), "pp"),
+      item(t("最大 |Δ|"), maximum == null ? "—" : Number(maximum).toFixed(2), "pp"),
     ].join("");
     $("#reconcile-note").textContent =
-      `${report.user?.username || ""} · ${count} 条 API 成绩 · ` +
-      `${report.generated_at || ""} · 引擎 pp 已叠加到 Top Plays`;
+      t`${report.user?.username || ""} · ${count} 条 API 成绩 · ` +
+      t`${report.generated_at || ""} · 引擎 pp 已叠加到 Top Plays`;
     $("#reconcile-panel").classList.remove("hidden");
   }
 
@@ -1434,7 +1451,7 @@
       return;
     }
     box.classList.remove("hidden");
-    $("#warnings-list").innerHTML = warnings.map((w) => `<li>${esc(w)}</li>`).join("");
+    $("#warnings-list").innerHTML = warnings.map((w) => `<li>${esc(t(w))}</li>`).join("");
   }
 
   function jump(id) {
@@ -1447,7 +1464,7 @@
   function updatePicker() {
     const links = document.querySelectorAll("#sections [data-target]:not(.hidden)");
     $("#section-picker").replaceChildren(...[...links].map(link =>
-      new Option(`跳转 · ${link.textContent}`, link.dataset.target)
+      new Option(t`跳转 · ${link.textContent}`, link.dataset.target)
     ));
   }
 
@@ -1466,7 +1483,7 @@
       else link.removeAttribute("aria-current");
     }
     $("#section-picker").value = active.dataset.target;
-    $("#top-jump").textContent = active.dataset.target === "top-plays" ? "回概览" : "Top 200";
+    $("#top-jump").textContent = active.dataset.target === "top-plays" ? t("回概览") : "Top 200";
     const strip = $(".section-links");
     if (strip.scrollWidth > strip.clientWidth) {
       const box = strip.getBoundingClientRect();
@@ -1482,6 +1499,10 @@
     if (mod && event.key.toLowerCase() === "k") {
       event.preventDefault();
       renderHome();
+    } else if (mod && event.key.toLowerCase() === "f" && state.view === "loading" && state.active?.preview) {
+      event.preventDefault();
+      $("#live-search").focus();
+      $("#live-search").select();
     } else if (mod && event.key.toLowerCase() === "f" && state.view === "dashboard") {
       event.preventDefault();
       jump("top-plays");
@@ -1489,7 +1510,10 @@
       $("#map-search").select();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      if (event.target === $("#map-search") && event.target.value) {
+      if (event.target === $("#live-search") && event.target.value) {
+        event.target.value = "";
+        event.target.dispatchEvent(new Event("input"));
+      } else if (event.target === $("#map-search") && event.target.value) {
         event.target.value = "";
         filterMaps();
       } else if (state.view === "dashboard" && profile.comparingPlayer()) {
@@ -1523,7 +1547,7 @@
       const card = toggle.closest("article");
       const expand = expanded => {
         card.classList.toggle("compact", !expanded);
-        toggle.textContent = expanded ? "精简列" : "全部列";
+        toggle.textContent = expanded ? t("精简列") : t("全部列");
         toggle.setAttribute("aria-expanded", String(expanded));
         $(".table-wrap", card).scrollLeft = 0;
       };
@@ -1598,7 +1622,7 @@
     for (const header of document.querySelectorAll("th[data-sort]")) {
       const action = document.createElement("button");
       action.type = "button";
-      action.textContent = header.textContent;
+      action.append(...header.childNodes);
       header.replaceChildren(action);
       header.addEventListener("click", () => {
         const key = header.dataset.sort;
@@ -1612,11 +1636,38 @@
     }
   }
 
+  function relabel() {
+    const api = $("#api-toggle");
+    if ($("#toast").dataset.source) $("#toast").textContent = t($("#toast").dataset.source);
+    api.textContent = api.getAttribute("aria-expanded") === "true" ? t("收起") :
+      state.meta?.api_configured ? t("更换凭据") : t("绑定 API");
+    $("#setup-test").textContent = state.binding ? t("验证中…") : t("保存并测试");
+    if ($("#setup-modal").open) checkSetup();
+    if (state.active) showProgress(state.active);
+    if (state.errorText) $("#error-msg").textContent = t(state.errorText);
+    homeHint(state.hintText, state.pendingSearch);
+    populateLocalPlayers();
+    updateActivity();
+    if (state.data) {
+      const offsets = [...document.querySelectorAll(".table-wrap")].map(el => [el, el.scrollTop, el.scrollLeft]);
+      render(state.data, true);
+      if (state.modResult) renderModResult(state.modResult);
+      for (const [el, top, left] of offsets) el.scrollTo(left, top);
+      updateSections();
+    }
+    $("#mod-filter-btn").textContent = state.modResult ? t("编辑筛选") : t("筛选成绩");
+    for (const toggle of document.querySelectorAll(".column-toggle")) {
+      toggle.textContent = toggle.getAttribute("aria-expanded") === "true" ? t("精简列") : t("全部列");
+    }
+  }
+
   async function init() {
     try {
-      await loadMeta();
+      const [catalog] = await Promise.all([api("/api/v1/ui"), loadMeta()]);
+      ui.init(catalog, relabel);
+      relabel();
     } catch (error) {
-      showError(`无法连接后端：${error.message}`, {retry: init});
+      showError(t`无法连接后端：${error.message}`, {retry: init});
       return;
     }
     homeHint();

@@ -21,11 +21,11 @@ from uuid import uuid4
 
 import httpx
 
-from app.config import ROOT
+from app.config import APP_VERSION, ROOT
 
 OFFLINE_MAPS = ROOT / "data" / "offline_maps"
 MAP_CACHE = ROOT / "data" / "lazer_maps"
-USER_AGENT = "osu-insight/0.2 (beatmap cache)"
+USER_AGENT = f"osu-insight/{APP_VERSION} (beatmap cache)"
 
 DEFAULT_WORKERS = max(1, int(os.environ.get("OSU_INSIGHT_MAP_WORKERS", "6")))
 MIN_OSU_BYTES = 500
@@ -117,6 +117,7 @@ def resolve_maps(
     workers: int = DEFAULT_WORKERS,
     cancelled: Callable[[], bool] | None = None,
     client: httpx.Client | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict[int, Path]:
     """Resolve many beatmap ids, downloading the missing ones concurrently."""
     resolved: dict[int, Path] = {}
@@ -129,6 +130,9 @@ def resolve_maps(
         elif allow_download:
             pending.append(beatmap_id)
 
+    total = len(resolved) + len(pending)
+    if progress:
+        progress(len(resolved), total)
     if not pending:
         return resolved
 
@@ -141,7 +145,7 @@ def resolve_maps(
             return download_map(beatmap_id)
 
         futures = {pool.submit(resolve_one, beatmap_id): beatmap_id for beatmap_id in pending}
-        for future in as_completed(futures):
+        for remaining, future in enumerate(as_completed(futures), 1):
             beatmap_id = futures[future]
             try:
                 path = future.result()
@@ -149,5 +153,7 @@ def resolve_maps(
                 path = None
             if path:
                 resolved[beatmap_id] = path
+            if progress and not (cancelled and cancelled()):
+                progress(total - len(pending) + remaining, total)
 
     return resolved
