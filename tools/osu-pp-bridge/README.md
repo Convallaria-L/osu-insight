@@ -44,6 +44,11 @@ Input:
 }
 ```
 
+For a long local import, append `--stream` after the input filename. Each
+line is a JSON document with a `results` array in input order. The first two
+updates arrive after 20 and 75 calculations. Subsequent batches contain up
+to 100 results. A per-score error still occupies the original score's slot.
+
 Output includes `pp`, `stars`, `aim`, `speed`, `reading`, `slider_factor`,
 `pp_aim`, `pp_speed`, `pp_accuracy`, `pp_reading`.
 
@@ -77,6 +82,8 @@ dotnet run --project tools/osu-pp-bridge -- --realm "$env:TEMP\client-copy.realm
 
 The dump includes beatmap id, star rating, mods JSON, statistics JSON,
 accuracy, max combo, total score and the locally stored pp (often null).
+The optional `beatmap_key` field is the local Realm primary key. It is valid
+for the snapshot being read and is never used as an online ID.
 
 ## Export offline maps
 
@@ -93,9 +100,12 @@ dotnet tools/osu-pp-bridge/bin/Debug/net10.0/osu-pp-bridge.dll `
   --export-maps "$env:TEMP\client-copy.realm" "$env:APPDATA\osu" "data\offline_maps"
 ```
 
-Arguments are `<realm-copy> <lazer-files-dir> <out-dir>`. The bridge uses
-`RealmFileStore` + `BeatmapInfo.File.GetStoragePath()`; output files are named
-`<beatmap_id>.osu`.
+The arguments are `<realm-copy> <lazer-files-dir> <out-dir> [selection.json]`.
+The bridge uses `RealmFileStore` and writes each file as `<beatmap_id>.osu`.
+The desktop importer passes a temporary JSON object mapping missing online
+beatmap IDs to the `beatmap_key` values from the same score dump. The bridge
+looks up these keys directly and checks each online ID before copying.
+An empty object exports nothing. Omit the file for an explicit full export.
 
 Local result: **3,687 maps, 0 missing**. `import_lazer.py --offline` then
 resolves everything from `data/offline_maps` without HTTP.

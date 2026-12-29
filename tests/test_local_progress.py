@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from itertools import pairwise
 from pathlib import Path
+
+import pytest
 
 from app import local_progress
 from app.osu import map_cache, related_tags
@@ -140,3 +143,102 @@ def test_local_multi_player_reads_realm_once_and_previews_before_tags(tmp_path, 
     assert previews[-1]["top_plays"][0]["pp"] == 201
     assert previews[-1]["skills3"]["sample"] == 1
     assert "raw_local" not in previews[-1]
+
+
+def test_local_play_preview_keeps_unknown_pp_unranked():
+    pool = [
+        {"beatmap_id": 1, "pp": None, "beatmap": "Pending", "accuracy": 91},
+        {"beatmap_id": 2, "pp": 0, "accuracy": 95},
+        {"beatmap_id": 3, "pp": 3, "accuracy": 96},
+        {"beatmap_id": 3, "pp": 8, "accuracy": 99},
+        {"beatmap_id": 4, "pp": None, "beatmap_key": "private"},
+    ]
+    result = lazer.preview_lazer_scores(pool)
+    assert [(p["beatmap_id"], p["position"], p["pp"]) for p in result] == [
+        (3, 1, 8), (1, None, None), (2, None, None), (4, None, None)
+    ]
+    assert result[1]["title"] == "Pending" and result[1]["acc"] == 91
+    assert "private" not in json.dumps(result)
+    assert len(lazer.preview_lazer_scores([{"beatmap_id": i} for i in range(1, 250)])) == 200
+
+
+def test_selective_map_export_uses_the_private_snapshot_and_handles_warm_cache(tmp_path, monkeypatch):
+    dest = tmp_path / "maps"
+    dest.mkdir()
+    already = dest / "100.osu"
+    already.write_bytes(b"existing map")
+    monkeypatch.setattr(lazer, "OFFLINE_MAPS", dest)
+    source = tmp_path / "game"
+    source.mkdir()
+    snapshot = tmp_path / "copy"
+    snapshot.mkdir()
+    copy = snapshot / "client.realm"
+    calls = []
+
+    def bridge(args):
+        assert args[:4] == ["--export-maps", str(copy), str(source), str(dest)]
+        assert Path(args[4]).parent == snapshot
+        calls.append(json.loads(Path(args[4]).read_text(encoding="utf8")))
+        return {"exported": 1, "missing": 0}
+
+    monkeypatch.setattr(lazer, "run_bridge", bridge)
+    lazer.export_local_maps(copy, source, {})
+    lazer.export_local_maps(copy, source, {123: "test-key"})
+    lazer.export_local_maps(copy, source, {124: None})  # older bridges cannot filter
+    assert calls == [{"123": "test-key"}]
+    assert not list(source.iterdir()) and already.read_bytes() == b"existing map"
+
+
+def test_stream_rejects_partial_results_and_supports_old_bridge():
+    def read(code, count=2, timeout=8):
+        seen = []
+        data = local_progress.stream_scores(
+            [sys.executable, "-c", "import json\n" + code],
+            count,
+            lambda start, batch: seen.append((start, len(batch))),
+            timeout=timeout,
+        )
+        return data["results"], seen
+
+    assert read('print(json.dumps({"results":[1,2]}, indent=2))') == ([1, 2], [(0, 2)])
+    assert read('for i in (1,2): print(json.dumps({"results":[i]}))') == (
+        [1, 2], [(0, 1), (1, 1)]
+    )
+    with pytest.raises(RuntimeError, match="1/2 scores"):
+        read('print(json.dumps({"results":[1]}))')
+    with pytest.raises(ValueError, match="length"):
+        read('print(json.dumps({"results":[1,2,3]}))')
+    with pytest.raises(subprocess.TimeoutExpired):
+        read("import time\ntime.sleep(15)", timeout=0.25)
+
+
+def test_streamed_local_skills_follow_best_play_and_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv(local_progress._CHANNEL, str(tmp_path))
+    progress = local_progress.ImportProgress()
+    progress.profile({"user": {"id": 7}, "top_plays": []}, 0.03, "raw", raw_local=True)
+    rows = [
+        ({"beatmap_id": i, "accuracy": 99, "beatmap": f"Map {i}"}, None, True, "")
+        for i in range(1, 21)
+    ]
+    rows.extend([rows[0], rows[1], ({"beatmap_id": 55}, None, False, "excluded")])
+    results = [
+        {"pp": p, "pp_aim": p / 2, "pp_speed": p / 4, "pp_reading": p / 8}
+        for p in [*range(10, 30), 99, 4, 150]
+    ]
+    results[3] = {"error": "bad map"}
+    updates = []
+
+    def batches(command, size, show):
+        assert size == len(rows)
+        for start, part in [(0, results[:20]), (20, results[20:])]:
+            show(start, part)
+            updates.append(progress.preview)
+        return {"results": results}
+
+    monkeypatch.setattr(lazer, "stream_scores", batches)
+    monkeypatch.setattr(lazer, "bridge_command", lambda args: args)
+    assert lazer.calculate_lazer(tmp_path / "scores.json", rows, progress)["results"] == results
+    assert updates[0]["skills3"]["sample"] == updates[1]["skills3"]["sample"] == 19
+    assert updates[0]["top_plays"][0]["pp"] == 29
+    final = {r["beatmap_id"]: r["pp"] for r in updates[1]["top_plays"]}
+    assert final[1] == 99 and final[2] == 11 and 55 not in final

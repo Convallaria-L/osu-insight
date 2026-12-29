@@ -614,10 +614,13 @@ def test_loading_profile_keyboard_progress_and_completion(window, analysis, qt):
     qt.processEvents()
     assert win.live.isVisible() and win.live.pending.isVisible()
     assert win.live.table.rowCount() == 0
-    win.api.jobs["1"]["preview"] = {**payload, "revision": 2, "top_plays": analysis["top_plays"][:4]}
+    first_plays = analysis["top_plays"][:4]
+    first_plays[-1] = {**first_plays[-1], "position": None, "pp": None}
+    win.api.jobs["1"]["preview"] = {**payload, "revision": 2, "top_plays": first_plays}
     win._poll_job()
     QTest.qWait(50)
     assert win.live.table.rowCount() == 4
+    assert win.live.table.item(3, 0).text() == win.live.table.item(3, 4).text() == "—"
     assert win.live.table.horizontalScrollBar().maximum() == 0
     assert win.live.table.item(0, 2).toolTip() and "(" in win.live.table.item(0, 2).toolTip()
     QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)

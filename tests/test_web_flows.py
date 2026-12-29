@@ -77,6 +77,23 @@ def site(tmp_path, monkeypatch, browser):
         submitted.append(username)
         if demo:
             return await real_analysis(db, settings, job_id, username, demo)
+        if username == "Pending":
+            db.update_job(job_id, status="running", progress=0.25, message="计算官方 pp 分量 20/220")
+            header = {"username": username, "id": 42}
+            pending = [
+                {"title": f"Pending {i}", "beatmap_id": i, "mods": "HD", "acc": 96.5}
+                for i in range(1, 30)
+            ]
+            db.publish_preview(job_id, {"user": header, "top_plays": pending, "raw_local": True})
+            while not (waiting.is_set() or next_page.is_set()):
+                await asyncio.sleep(0.02)
+            ordered = [
+                dict(p, pp=100 - i, position=i)
+                for i, p in enumerate(pending[-4:] + pending[:-4], 1)
+            ]
+            db.publish_preview(job_id, {"user": header, "top_plays": ordered})
+            while not waiting.is_set():
+                await asyncio.sleep(0.02)
         if username == "Alice":
             db.update_job(job_id, status="running", progress=0.25, message="Alice")
             header = {**payload["user"], "username": username, "id": 42}
@@ -505,3 +522,25 @@ def test_web_term_tooltips_language_and_preserved_comparison(site):
     page.select_option("#ui-language", "zh_CN")
     page.click("#setup-close")
     assert tag.inner_text() == cn
+
+
+def test_live_reordering_keeps_the_focused_map_and_unrated_plays(site):
+    page = site.page
+    page.fill("#user-input", "Pending")
+    page.press("#user-input", "Enter")
+    page.click("#setup-link")
+    page.fill("#setup-client-id", "123")
+    page.fill("#setup-client-secret", "test-secret")
+    page.press("#setup-client-secret", "Enter")
+    row = page.locator('#live-rows tr[data-id="13"]')
+    assert row.locator("td").first.inner_text() == "—"
+    assert row.locator("td").last.inner_text() == "—"
+    row.locator("a").focus()
+    top = row.evaluate("el => el.getBoundingClientRect().top")
+    site.next_page.set()
+    page.wait_for_function("""() => document.querySelector('#live-rows tr[data-id="13"] td').textContent === '17'""")
+    assert row.locator("a").evaluate("el => el === document.activeElement")
+    assert abs(top - row.evaluate("el => el.getBoundingClientRect().top")) < 2
+    assert row.locator("td").last.inner_text() == "83"
+    site.finish.set()
+    page.wait_for_selector("#dashboard:visible")

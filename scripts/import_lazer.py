@@ -42,10 +42,11 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.analysis.pipeline import analyze, tag_statistics  # noqa: E402
+from app.analysis.skills3 import compute_skills3  # noqa: E402
 from app.bridge import bridge_command  # noqa: E402
 from app.config import ROOT, settings  # noqa: E402
 from app.ingest import Bundle, fetch_tags  # noqa: E402
-from app.local_progress import ImportProgress  # noqa: E402
+from app.local_progress import ImportProgress, stream_scores  # noqa: E402
 from app.osu.client import OsuClient  # noqa: E402
 from app.osu.map_cache import cached_map, resolve_maps  # noqa: E402
 from app.osu.mods import canonical  # noqa: E402
@@ -98,31 +99,27 @@ def copy_realm(source: Path, target: Path) -> Path:
     raise RuntimeError(f"无法复制 client.realm：{source}")
 
 
-def export_local_maps(realm_copy: Path, lazer_dir: Path | None = None) -> None:
-    """Export the user's own lazer .osu files into the local map cache.
-
-    Public releases no longer ship beatmap files.  On the first local analysis
-    we can rebuild the map cache from the user's own lazer installation, which
-    avoids downloading thousands of maps from osu.ppy.sh and keeps analysis
-    offline for maps the user already owns.  Failure is non-fatal: the normal
-    download path still works.
-    """
-    if OFFLINE_MAPS.exists() and any(OFFLINE_MAPS.glob("*.osu")):
+def export_local_maps(realm_copy: Path, lazer_dir: Path, missing: dict[int, str | None]) -> None:
+    """Read only the requested beatmaps from the same private Realm snapshot."""
+    if not missing or not lazer_dir.is_dir():
         return
-    if lazer_dir is None:
-        lazer_dir = lazer_realm_path().parent
-    if not lazer_dir.exists():
-        return
+    command = ["--export-maps", str(realm_copy), str(lazer_dir), str(OFFLINE_MAPS)]
     try:
-        payload = run_bridge(
-            ["--export-maps", str(realm_copy), str(lazer_dir), str(OFFLINE_MAPS)]
-        )
+        if all(missing.values()):
+            # Keep the keys beside the temporary Realm, out of analysis data and logs.
+            manifest = realm_copy.with_name("selected-maps.json")
+            manifest.write_text(json.dumps(missing), encoding="utf8")
+            command.append(str(manifest))
+        elif OFFLINE_MAPS.is_dir() and any(OFFLINE_MAPS.glob("*.osu")):
+            # Old bridges without beatmap keys can only do a full export once.
+            return
+        payload = run_bridge(command)
         print(
             f"local maps exported: {payload.get('exported', '?')} "
             f"(missing {payload.get('missing', '?')})",
             flush=True,
         )
-    except Exception as exc:  # noqa: BLE001 - map downloads remain available
+    except Exception as exc:  # noqa: BLE001 - stable and downloads remain available
         print(f"WARNING: could not export local lazer maps: {exc}", file=sys.stderr)
 
 
@@ -563,6 +560,7 @@ def import_stable_records(
     *,
     stable_dir: Path | None = None,
     no_stable: bool = False,
+    progress: ImportProgress | None = None,
 ) -> tuple[list[dict], dict]:
     """Read osu!stable scores.db + osu!.db, run the engine, return records + info."""
     info: dict = {
@@ -637,7 +635,17 @@ def import_stable_records(
     input_path = ROOT / "data" / "local_stable_bridge_input.json"
     input_path.write_text(json.dumps(bridge_input, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"stable: {info['scores']} scores, {len(prepared)} resolved; running engine...")
-    output = run_bridge([str(input_path)])
+    if progress and progress.path and len(prepared) > 20:
+        def stable_batch(start, batch):
+            done = start + len(batch)
+            progress.report(
+                0.51 + 0.09 * done / len(prepared),
+                f"合并 stable 成绩 {done}/{len(prepared)}",
+            )
+
+        output = stream_scores(bridge_command([str(input_path)]), len(prepared), stable_batch)
+    else:
+        output = run_bridge([str(input_path)])
     results = output.get("results") or []
     (ROOT / "data" / "local_stable_bridge_results.json").write_text(
         json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -771,6 +779,78 @@ def main() -> int:
         return 2
 
 
+def local_play(score: dict, pp: float | None, position: int | None) -> dict:
+    bid = int(score["beatmap_id"])
+    return {
+        "position": position,
+        "beatmap_id": bid,
+        "title": score.get("beatmap") or f"#{bid}",
+        "platform": "lazer",
+        "mods": canonical(mods_of(score)).display_str,
+        "pp": pp,
+        "acc": score.get("accuracy"),
+    }
+
+
+def preview_lazer_scores(pool: list[dict]) -> list[dict]:
+    """Show local plays even when lazer hasn't stored pp. Never invent a pending rank."""
+    rows = {}
+    for score in sorted(pool, key=lambda s: s.get("pp") or 0, reverse=True):
+        bid = int(score["beatmap_id"])
+        if bid in rows:
+            continue
+        pp = score.get("pp")
+        ranked = pp is not None and pp > 0
+        rows[bid] = local_play(score, pp if ranked else None, len(rows) + 1 if ranked else None)
+        if len(rows) == 200:
+            break
+    return list(rows.values())
+
+
+def calculate_lazer(input_path: Path, prepared: list[tuple], progress: ImportProgress) -> dict:
+    total = len(prepared)
+    if not progress.path or total <= 20:
+        return run_bridge([str(input_path)])
+
+    # Only publish the selected scope. A raw row remains visible until the
+    # engine has a result for its map. Later attempts can improve that result.
+    snapshot = progress.preview if progress.index == 0 else None
+    best = {row["beatmap_id"]: row for row in (snapshot or {}).get("top_plays", [])}
+    last = 0.0
+
+    def batch_ready(start, batch):
+        nonlocal last
+        done = start + len(batch)
+        if snapshot:
+            for i, result in enumerate(batch, start):
+                score, _, eligible, _ = prepared[i]
+                if (progress.mode == "official" and not eligible) or result.get("error"):
+                    continue
+                pp = result.get("pp") or 0
+                bid = int(score["beatmap_id"])
+                previous = best.get(bid) or {}
+                if pp <= 0 or (previous.get("pp_aim") is not None and previous["pp"] >= pp):
+                    continue
+                row = local_play(score, pp, None)
+                for key in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy"):
+                    row[key] = result.get(key)
+                best[bid] = row
+
+        now = time.monotonic()
+        if done not in (20, 75, total) and now - last < 0.5:
+            return
+        last = now
+        preview = None
+        if snapshot:
+            ordered = sorted(best.values(), key=lambda row: row.get("pp") or 0, reverse=True)[:200]
+            plays = [dict(row, position=i if row.get("pp") else None)
+                     for i, row in enumerate(ordered, 1)]
+            preview = {**snapshot, "top_plays": plays, "skills3": compute_skills3(plays)}
+        progress.report(0.34 + 0.16 * done / total, f"计算官方 pp 分量 {done}/{total}", preview)
+
+    return stream_scores(bridge_command([str(input_path)]), total, batch_ready)
+
+
 def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> int:
     players = player_table(all_scores)
     print(f"local scores: {len(all_scores)}; players: {len(players)}")
@@ -813,8 +893,9 @@ def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> in
         key=lambda s: (s.get("star_rating") or 0) * ((s.get("accuracy") or 0) / 100.0) ** 2,
         reverse=True,
     )
-    eligible_candidates = [score for score in candidates if eligibility(score)[0]]
-    ineligible_candidates = [score for score in candidates if not eligibility(score)[0]]
+    eligible_candidates, ineligible_candidates = [], []
+    for score in candidates:
+        (eligible_candidates if eligibility(score)[0] else ineligible_candidates).append(score)
     if args.limit and args.limit > 0:
         # Keep all eligible scores first, then fill with ineligible ones.
         selected = eligible_candidates[: args.limit]
@@ -827,34 +908,23 @@ def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> in
             )
     else:
         selected = eligible_candidates + ineligible_candidates
-    official_count = sum(1 for score in selected if eligibility(score)[0])
+    official_count = min(len(eligible_candidates), len(selected))
     print(f"candidates: {len(candidates)}; selected: {len(selected)}; officially eligible: {official_count}")
 
     if progress.path and progress.index == 0:
         # Show pp already stored by lazer while the official engine recomputes it.
-        pool = eligible_candidates if progress.mode == "official" else selected
-        raw = {}
-        for score in sorted(pool, key=lambda s: s.get("pp") or 0, reverse=True):
-            bid = int(score["beatmap_id"])
-            if bid in raw or (score.get("pp") or 0) <= 0:
-                continue
-            raw[bid] = {
-                "position": len(raw) + 1, "beatmap_id": bid,
-                "title": score.get("beatmap") or f"#{bid}", "platform": "lazer",
-                "mods": canonical(mods_of(score)).display_str,
-                "pp": score.get("pp"), "acc": score.get("accuracy"),
-            }
-            if len(raw) == 200:
-                break
+        pool = selected[:official_count] if progress.mode == "official" else selected
         progress.profile(
             {"user": {"id": user_id, "username": username, "play_count": len(player_scores)},
-             "top_plays": list(raw.values())},
+             "top_plays": preview_lazer_scores(pool)},
             0.03, "正在整理本地谱面…", raw_local=True,
         )
-    export_local_maps(copy, realm.parent)
-    map_ids = {int(score["beatmap_id"]) for score in selected}
+    keys = {int(s["beatmap_id"]): s.get("beatmap_key") for s in selected}
+    map_ids = set(keys)
+    missing = {bid: key for bid, key in keys.items() if not cached_map(bid)}
+    export_local_maps(copy, realm.parent, missing)
     index = {}
-    if args.refresh_index or any(not cached_map(bid) for bid in map_ids):
+    if args.refresh_index or any(not cached_map(bid) for bid in missing):
         index = build_index(refresh=args.refresh_index)
 
     def maps_done(done, total):
@@ -902,7 +972,7 @@ def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> in
 
     progress.report(0.34, f"计算官方 pp 分量 {len(selected_meta)} 条")
     print("running official engine (this may take a while)...")
-    output = run_bridge([str(input_path)])
+    output = calculate_lazer(input_path, selected_meta, progress)
     results = output.get("results") or []
     (ROOT / "data" / "local_bridge_results.json").write_text(
         json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -980,6 +1050,7 @@ def import_player(args, realm, copy, all_scores, progress: ImportProgress) -> in
             username,
             stable_dir=args.stable_dir,
             no_stable=args.no_stable,
+            progress=progress,
         )
     except Exception as exc:  # keep lazer results even if the stable db is odd
         print(f"WARNING: stable merge failed: {type(exc).__name__}: {exc}", file=sys.stderr)

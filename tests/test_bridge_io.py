@@ -64,3 +64,47 @@ def test_redirected_bridge_roundtrips_unicode_paths(tmp_path):
     assert result.returncode == 1
     (row,) = json.loads(result.stdout)["results"]
     assert row["beatmap_path"] == path and row["error"]
+
+
+@pytest.mark.skipif(not bridge_available(), reason="build pp bridge to verify incremental batches")
+def test_streamed_bridge_preserves_order_and_distinct_clock_rates(tmp_path):
+    from app.local_progress import stream_scores
+    from scripts.import_lazer import run_bridge
+
+    chart = tmp_path / "测试谱面.osu"
+    chart.write_text(
+        "osu file format v14\n[General]\nMode:0\n"
+        "[Metadata]\nTitle:Fixture\nArtist:Synthetic\nCreator:Test\nVersion:Standard\n"
+        "[Difficulty]\nCircleSize:4\nOverallDifficulty:6\nApproachRate:8\n"
+        "[TimingPoints]\n0,500,4,2,1,100,1,0\n[HitObjects]\n"
+        + "".join(
+            f"{64 + (i * 177) % 380},{50 + (i * 197) % 280},{1000 + i * 250},1,0,0:0:0:0:\n"
+            for i in range(30)
+        ),
+        encoding="utf8",
+    )
+    src = tmp_path / "input.json"
+    rows = [
+        {
+            "beatmap_path": str(chart), "beatmap_id": i,
+            "n300": 30, "max_combo": 30, "is_legacy": True, "mods": 64,
+            "clock_rate": (1.2, 1.5)[i % 2],
+        }
+        for i in range(180)
+    ]
+    rows[73] = {"beatmap_path": str(tmp_path / "missing.osu")}
+    src.write_text(json.dumps({"scores": rows}), encoding="utf8")
+    ordinary = run_bridge([str(src)])
+    sizes = []
+    streamed = stream_scores(
+        bridge_command([str(src)]), len(rows), lambda start, part: sizes.append(start + len(part))
+    )
+    assert sizes == [20, 75, 175, 180]
+    assert streamed == ordinary
+    results = streamed["results"]
+    assert results[73]["error"]
+    assert results[0]["stars"] < results[1]["stars"]
+    assert [row.get("beatmap_id") for row in results] == [row.get("beatmap_id") for row in rows]
+    for i in (0, 1):
+        src.write_text(json.dumps({"scores": [rows[i]]}), encoding="utf8")
+        assert run_bridge([str(src)])["results"][0] == results[i]

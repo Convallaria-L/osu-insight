@@ -12,7 +12,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 
 from app.live import compact_profile
 
@@ -64,6 +64,57 @@ class ImportProgress:
         if not self.path:
             return
         self.report(fraction, message, {**compact_profile(data, cached=False), **more})
+
+
+def stream_scores(command, expected: int, on_batch, *, timeout: float = 3600) -> dict:
+    """Collect ordered batches without holding a second full JSON string in memory."""
+    rows = []
+    expired = Event()
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        [*command, "--stream"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=errors,
+        text=True,
+        encoding="utf8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        def expire():
+            expired.set()
+            process.kill()
+
+        timer = Timer(timeout, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            for line in process.stdout:
+                if not line.strip():
+                    continue
+                # Older bridges ignore the flag and print a single indented document.
+                if line.strip() == "{":
+                    line += process.stdout.read()
+                batch = json.loads(line)["results"]
+                if not isinstance(batch, list) or len(rows) + len(batch) > expected:
+                    raise ValueError("invalid pp batch length")
+                start = len(rows)
+                rows.extend(batch)
+                on_batch(start, batch)
+            code = process.wait()
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            timer.cancel()
+            timer.join()
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, timeout)
+
+        if code not in (0, 1) or len(rows) != expected:
+            errors.seek(0)
+            detail = errors.read(1200).decode("utf-8", errors="replace")
+            raise RuntimeError(f"bridge failed ({code}), {len(rows)}/{expected} scores: {detail}")
+    return {"results": rows}
 
 
 def run_import(command, *, mode, progress, publish, **kwargs) -> subprocess.CompletedProcess:

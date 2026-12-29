@@ -106,14 +106,14 @@ class LivePanel(QWidget):
         self.search.textChanged.connect(self.filter)
         bar.addWidget(self.matches)
         bar.addWidget(self.search)
-        scores, content = widgets.card("最佳成绩", right=search)
+        scores, content = widgets.card("已载入的成绩", right=search)
         scores.layout().setContentsMargins(16, 10, 16, 10)
         scores.layout().setSpacing(6)
         columns.addWidget(scores, 5)
         self.pending = label("正在读取最佳成绩…", role="muted", wrap=True)
         content.addWidget(self.pending)
         self.table = table = QTableWidget(0, 5)
-        table.setAccessibleName(tr("最佳成绩"))
+        table.setAccessibleName(tr("已载入的成绩"))
         table.setHorizontalHeaderLabels(["#", tr("谱面"), "Mods", tr("准确率"), "pp"])
         table.setShowGrid(False)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -237,7 +237,7 @@ class LivePanel(QWidget):
                 )
                 for col, text in enumerate(
                     (
-                        str(p.get("position") or i + 1),
+                        str(p.get("position") or i + 1) if pp is not None else "—",
                         title + ("\n" + diff if diff else ""),
                         mods,
                         f"{acc:.2f}%" if acc is not None else "—",

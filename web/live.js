@@ -45,12 +45,22 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
       pairs.map(([label, value]) => `<div><small>${esc(label)}</small>${esc(value)}</div>`).join("");
   }
 
+  function firstVisible() {
+    if (!wrap.scrollTop || !wrap.clientHeight) return null;
+    const edge = wrap.getBoundingClientRect().top + $("thead", wrap).offsetHeight;
+    return [...rows.rows].find(row => !row.hidden && row.getBoundingClientRect().bottom > edge);
+  }
+
   function list(plays) {
     // Component and tag updates have no effect on visible table cells. Avoid
     // replacing focused rows or resetting the scroll position on these updates.
     const signature = JSON.stringify(plays.map(p => [p.position, p.beatmap_id, p.title,
       p.artist, p.version, p.mods, p.acc, p.pp, p.platform]));
     if (signature === lastList) return;
+    const focused = rows.contains(document.activeElement) ? document.activeElement : null;
+    const anchor = focused?.closest("tr") || (lastList && firstVisible());
+    const offset = anchor && anchor.getBoundingClientRect().top;
+    const tabIndex = focused && [...anchor.querySelectorAll("a,[tabindex]")].indexOf(focused);
     lastList = signature;
     const top = owner.liveScroll || 0;
     rows.innerHTML = plays.map(p => {
@@ -59,12 +69,24 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
         ? `<a href="https://osu.ppy.sh/b/${Number(p.beatmap_id)}" target="_blank" rel="noreferrer">${label}</a>`
         : label;
       return `<tr data-search="${esc(searchText(p))}" data-id="${esc(p.beatmap_id)}">
-        <td>${esc(p.position)}</td><td>${map}<small>${esc([p.artist,p.version].filter(Boolean).join(" · "))}</small></td>
+        <td>${esc(p.position ?? "—")}</td><td>${map}<small>${esc([p.artist,p.version].filter(Boolean).join(" · "))}</small></td>
         <td>${modIconsHtml(p.mods)}</td><td>${p.acc == null ? "—" : Number(p.acc).toFixed(2)+"%"}</td>
         <td>${fmtPp(p.pp)}</td></tr>`;
     }).join("");
     filter();
     wrap.scrollTop = top;
+    if (anchor) {
+      const same = [...rows.rows].find(row => !row.hidden && row.dataset.id === anchor.dataset.id);
+      if (same) {
+        wrap.scrollTop += same.getBoundingClientRect().top - offset;
+        if (focused) {
+          const targets = same.querySelectorAll("a,[tabindex]");
+          (targets[tabIndex] || targets[0] || wrap).focus({preventScroll:true});
+        }
+      } else if (focused) {
+        wrap.focus({preventScroll:true});
+      }
+    }
   }
 
   function components(plays) {
@@ -74,7 +96,7 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
         .filter(([axis]) => play["pp_"+axis] != null)
         .map(([axis,label]) => `${label}  ${Number(play["pp_"+axis]).toFixed(2)} pp`);
       const cell = row.cells[4];
-      if (summary.length && !cell.dataset.tip) {
+      if (summary.length && cell.dataset.tip !== summary.join("\n")) {
         cell.dataset.tip = summary.join("\n");
         cell.setAttribute("aria-description", cell.dataset.tip);
       } else if (!summary.length && cell.dataset.tip) {
@@ -119,11 +141,7 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
   }
   function leave(task) {
     if (owner !== task) return;
-    if (wrap.scrollTop > 0) {
-      const edge = wrap.getBoundingClientRect().top + $("thead", wrap).offsetHeight;
-      const first = [...rows.rows].find(row => !row.hidden && row.getBoundingClientRect().bottom > edge);
-      task.liveAnchor = first?.dataset.id;
-    }
+    task.liveAnchor = firstVisible()?.dataset.id;
     task.liveFocus = input === document.activeElement;
     owner = lastUser = shown = lastList = null;
     rows.replaceChildren();
