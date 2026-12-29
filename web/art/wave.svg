@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="60" viewBox="0 0 96 60">
+<defs><linearGradient id="oi-cover-blue" x1="0" y1="1" x2=".4" y2="0"><stop stop-color="#1044af"/><stop offset=".54" stop-color="#6fdfff"/><stop offset="1" stop-color="#2e65e6"/></linearGradient></defs>
+            <path fill="url(#oi-cover-blue)" d="M0 0H96V60H0Z"/>
+            <circle cx="66" cy="25" r="19" fill="#fffcde"/>
+            <path fill="#fffbdc" d="M14 35Q12 26 21 27Q22 15 33 18Q43 22 38 27Q44 24 46 32L65 33L73 38H0V34Z"/>
+            <path fill="#9eeaff" d="M0 35H13Q18 29 24 31Q28 24 34 25L31 29Q38 29 42 34H68L59 36H0Z"/>
+            <path fill="#178ed6" d="M0 37L96 35V60H0Z"/>
+            <path fill="#134bb3" d="M0 45L22 43L30 46L84 39L78 42L96 41V60H0Z"/>
+            <path fill="#141b73" d="M0 22L10 38L22 41L24 44L36 45L28 49L9 52L0 54ZM96 29L88 37L80 38L73 43L96 41ZM0 58L38 53L51 56L96 50L96 60H0Z"/>
+            <path fill="#fffbd6" d="M46 36L86 35L63 38L74 38L57 40L68 41L51 43L56 39L75 37ZM47 46L63 43L60 45L75 45L55 47L47 50L36 50Z"/>
+            <g stroke="#fff" stroke-width="1.4" fill="none"><path d="M19 11Q24 10 27 14Q29 10 34 10M39 7Q42 6 44 8Q47 5 48 6"/></g>
+</svg>

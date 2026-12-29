@@ -5,74 +5,120 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>osu! insight — 成绩与实力分析</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23ff66aa'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=202612261918">
+  <link rel="stylesheet" href="/static/style.css?v=20261229d">
+  <link rel="stylesheet" href="/static/profile.css?v=20261229d">
+  <link rel="stylesheet" href="/static/live.css?v=20261229e">
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
 
   <header class="topbar">
-    <a class="brand" href="#/" id="brand">osu!<span>insight</span><em>beta</em></a>
-    <div id="meta-line" class="meta-line">加载中…</div>
+    <a class="brand" href="#/" id="brand"><img alt="" width="30" height="30" src="/static/art/mark.svg">osu!<span>insight</span></a>
     <button id="setup-btn" class="ghost small" type="button" title="绑定 osu! API / 查看本地路径状态">设置</button>
-    <button id="close-view" class="close-view hidden" type="button" title="返回主页" aria-label="返回主页">✕</button>
+    <button id="close-view" class="ghost small hidden" type="button" title="返回主页 (Ctrl+K)">返回主页</button>
+    <nav id="sections" class="hidden" aria-label="分析结果">
+      <div class="section-links">
+        <button type="button" data-target="dashboard">概览</button>
+        <button type="button" data-target="trend-card" id="trend-jump">趋势</button>
+        <button type="button" data-target="comparison" id="compare-jump">技能对比</button>
+        <button type="button" data-target="mod-result-card" class="hidden">筛选结果</button>
+        <button type="button" data-target="skills">三维技能</button>
+        <button type="button" data-target="mods">Mods / Tags</button>
+        <button type="button" data-target="distributions">分布</button>
+        <button type="button" data-target="top-plays">Top 200</button>
+      </div>
+      <select id="section-picker" aria-label="跳转分区"></select>
+      <button id="top-jump" class="ghost small" type="button">Top 200</button>
+      <button id="mod-filter-btn" class="primary small" type="button">筛选成绩</button>
+    </nav>
   </header>
 
   <main id="app">
     <section id="home" class="home">
       <div class="home-hero">
-        <div class="hero-kicker">OSU! INSIGHT · 玩家成绩查询与分析</div>
         <h1>查询玩家的<span>成绩与实力</span></h1>
-        <p class="hero-sub">
-          输入 osu! 用户名，拉取官方 best 200，用官方 ppy.osu.Game 引擎重算 pp，
-          拆解三维技能、Mods、Tags 与分布。
-        </p>
+        <p class="hero-sub">查看 Top 200、pp 构成和技能分布</p>
       </div>
-
-      <div class="home-search">
-        <input id="user-input" type="text" autocomplete="off" spellcheck="false"
-               placeholder="输入 osu! 用户名，例如 @mrekk" aria-label="osu! 用户名">
-        <button id="analyze-btn" class="primary big">搜索</button>
+      <form class="home-search" id="player-search">
+        <input id="user-input" type="search" autocomplete="off" spellcheck="false"
+               placeholder="用户名、玩家 ID 或 osu! 主页链接" aria-label="搜索玩家" aria-describedby="home-hint">
+        <button id="analyze-btn" type="submit" class="primary big">搜索</button>
+      </form>
+      <div class="home-status">
+        <span class="muted" id="home-hint" role="status"></span>
+        <button id="setup-link" class="inline hidden" type="button">绑定 API</button>
       </div>
-
       <div class="home-local">
-        <button id="local-btn" class="big local-btn" type="button">分析本地成绩</button>
-        <p class="tiny muted">
-          读取本机 lazer（client.realm）与 stable（scores.db）的本地成绩，
-          合并后按官方规则重算 pp，显示 Top 200 与平台来源。
-        </p>
+        <button id="local-btn" class="big local-btn" type="button" title="读取 lazer，合并同名玩家的 stable 成绩">分析本地成绩</button>
+        <button id="demo-btn" class="big local-btn" type="button" title="用合成成绩体验分析，无需配置 API">查看演示</button>
       </div>
-
-      <p class="hero-note">
-        本地运行 · 只读公开数据 · 与 osu! / ppy Pty Ltd 无隶属关系
-      </p>
+      <div id="activity" class="hidden" aria-label="继续查看"></div>
     </section>
 
     <section id="loading" class="loading card hidden">
       <div class="spinner" aria-hidden="true"></div>
-      <div class="loading-copy">
+      <div class="loading-copy" role="status">
         <strong id="loading-title">正在分析…</strong>
         <span id="loading-msg" class="muted">准备中</span>
       </div>
-      <div class="progress"><div id="progress-bar"></div></div>
-      <p class="tiny muted">
-        首次分析需要抓取 best 200 与谱面属性，受 osu! API 60 请求/分钟限制，可能需要 1–2 分钟。
-      </p>
+      <div class="progress" role="progressbar" aria-label="任务进度"><div id="progress-bar"></div></div>
+      <span id="elapsed" class="muted"></span>
+      <span class="tiny muted">返回主页后任务会继续，可随时查看进度。</span>
+      <button class="ghost" id="background" type="button">后台运行</button>
+    </section>
+
+    <section id="live" class="hidden" aria-label="实时预览">
+      <div class="live-banner">
+        <div id="live-cover"></div>
+        <div id="live-avatar" class="portrait"></div>
+        <div class="live-about">
+          <div class="live-title"><h2 id="live-user"></h2><small id="live-badge"></small></div>
+          <div id="live-stats"></div>
+        </div>
+      </div>
+      <div class="live-grid">
+        <section class="card live-list">
+          <div class="live-head">
+            <h3>已载入的成绩</h3><span id="live-count" class="tiny muted"></span>
+            <input type="search" id="live-search" autocomplete="off" aria-label="搜索谱面"
+              placeholder="搜索谱面、曲师、难度或 Mods" disabled>
+          </div>
+          <div id="live-wrap" tabindex="0" aria-label="已载入的成绩">
+            <table><thead><tr><th>#</th><th>谱面</th><th>Mods</th><th>准确率</th><th>pp</th></tr></thead>
+              <tbody id="live-rows"></tbody></table>
+            <p class="muted" id="live-empty"></p>
+          </div>
+        </section>
+        <aside class="live-extra">
+          <section class="card">
+            <div class="live-head"><h3>技能构成</h3><span id="live-sample" class="tiny muted" title="已计算技能分量的成绩数 / 本次已载入的成绩数"></span></div>
+            <div id="live-skills"></div>
+          </section>
+          <section class="card">
+            <div class="live-head"><h3>谱面标签</h3><span id="live-sets" class="tiny muted" title="已读取标签的谱面集 / 全部谱面集"></span></div>
+            <div id="live-tags"></div>
+          </section>
+        </aside>
+      </div>
     </section>
 
     <section id="error" class="error card hidden">
-      <strong>出错了</strong>
-      <p id="error-msg"></p>
+      <strong>未能完成分析</strong>
+      <p id="error-msg" role="alert"></p>
+      <details id="error-details" class="hidden">
+        <summary>错误详情</summary>
+        <pre></pre>
+      </details>
       <div class="error-actions">
-        <button id="error-retry" class="primary">重试</button>
+        <button id="error-retry" class="primary" type="button">重试</button>
+        <button id="error-setup" class="ghost" type="button">查看设置</button>
+        <button id="error-cache" class="ghost" type="button">查看上次结果</button>
+        <button id="error-previous" class="ghost" type="button">返回结果</button>
+        <button id="error-home" class="ghost" type="button">返回主页</button>
       </div>
     </section>
 
     <section id="dashboard" class="dashboard hidden">
-      <div id="demo-banner" class="banner hidden">
-        <strong>演示数据</strong>
-        <span>真实 .osu 谱面 + rosu-pp 旧算法 + 合成成绩，不代表任何真实玩家。</span>
-      </div>
-
       <div id="local-banner" class="banner local hidden">
         <strong>本地成绩</strong>
         <select id="local-player" class="local-select hidden" aria-label="本地玩家"></select>
@@ -83,31 +129,83 @@
         </div>
       </div>
 
-      <section class="card player-card">
-        <div id="player-avatar" class="avatar">?</div>
-        <div class="player-id">
-          <div class="player-name-row">
-            <div class="player-name" id="player-name">—</div>
-            <button id="player-refresh" class="icon-btn" type="button" title="重新计算各项数据" aria-label="重新计算各项数据">↻</button>
-          </div>
-          <div class="player-sub" id="player-sub">—</div>
+      <section class="profile-hero" aria-label="玩家资料">
+        <div id="cover-art" aria-hidden="true"></div>
+        <div id="player-avatar" class="portrait"></div>
+        <div class="identity">
+          <h1 id="player-name"></h1>
+          <span id="player-sub"></span>
+          <button id="player-refresh" class="quiet" type="button" title="重新计算各项数据">刷新</button>
         </div>
-        <div class="player-score">
-          <button id="mod-filter-btn" class="primary small" type="button">筛选模组</button>
-          <div class="player-pp">
-            <div class="pp-value" id="player-pp">—</div>
-            <div class="pp-label">performance points</div>
-          </div>
-        </div>
-        <div class="recon" id="recon">—</div>
+        <div id="profile-stats"></div>
       </section>
 
-      <section id="metrics" class="metrics"></section>
+      <div class="profile-grid">
+        <article class="card" id="trend-card">
+          <header class="profile-head">
+            <h2 id="trend-title">全球排名走势</h2>
+            <span id="trend-delta"></span>
+            <div class="switch" id="trend-period" role="group" aria-label="统计范围"></div>
+          </header>
+          <div id="trend-chart"></div>
+        </article>
+        <article class="card" id="mix-card">
+          <header class="profile-head">
+            <h2>技能构成</h2>
+            <button id="mix-details" class="quiet" type="button">技能详情 ›</button>
+          </header>
+          <div id="mix-display"></div>
+        </article>
+      </div>
+
+      <article id="comparison" class="card hidden">
+        <header class="profile-head">
+          <h2 id="comparison-title">技能对比</h2>
+          <div id="mix-mode" class="switch" role="group" aria-label="对比对象">
+            <button type="button" data-compare="peers" aria-pressed="true">同水平</button>
+            <button type="button" data-compare="player" aria-pressed="false">指定玩家</button>
+          </div>
+          <span class="muted tiny" id="comparison-info"></span>
+          <div class="switch" id="comparison-units" role="group" aria-label="比较单位">
+            <button type="button" data-unit="pp" aria-pressed="true">加权 pp</button>
+            <button type="button" data-unit="shares" aria-pressed="false">占比</button>
+          </div>
+          <button type="button" class="quiet" id="comparison-close" aria-controls="comparison-body" aria-expanded="true">收起</button>
+        </header>
+        <div id="comparison-body">
+        <form id="compare-form" class="hidden">
+          <select id="compare-choices" aria-label="已分析的玩家"></select>
+          <input id="compare-name" placeholder="用户名、玩家 ID 或 osu! 主页链接" aria-label="指定玩家" maxlength="300" autocomplete="off" spellcheck="false">
+          <button class="primary small" type="submit" id="compare-go">比较</button>
+        </form>
+        <div class="compare-progress">
+          <p role="status" id="compare-status"></p>
+          <button type="button" class="quiet hidden" id="compare-stop">停止计算</button>
+        </div>
+        <div id="compare-grid" aria-live="polite"></div>
+        <div class="compare-bottom">
+          <span id="compare-note" class="muted tiny"></span>
+          <button id="compare-online" class="primary small hidden" type="button">联网补充样本</button>
+          <button id="compare-bind" class="primary small hidden" type="button">绑定 API</button>
+        </div>
+        <details id="compare-details"><summary>样本详情</summary><div></div></details>
+        </div>
+      </article>
+
+      <article id="highlights" class="card">
+        <header class="profile-head">
+          <h2>代表成绩</h2>
+          <span class="muted tiny">每张谱面取最高 pp</span>
+          <button type="button" class="quiet" id="all-scores">Top 200</button>
+        </header>
+        <div id="highlight-list"></div>
+      </article>
 
       <article id="mod-result-card" class="card hidden">
         <header class="card-head">
-          <h2>模组筛选结果</h2>
+          <h2>筛选结果</h2>
           <div class="head-actions">
+            <button type="button" class="ghost small column-toggle" aria-controls="mod-result-table">全部列</button>
             <span id="mod-result-chips" class="pill-row"></span>
             <button id="mod-result-clear" class="ghost small" type="button">清除</button>
           </div>
@@ -128,7 +226,7 @@
       </article>
 
       <div class="grid">
-        <article class="card radar-card">
+        <article id="skills" class="card radar-card">
           <header class="card-head">
             <h2>三维技能模型</h2>
           </header>
@@ -136,16 +234,18 @@
             <div id="skill3" class="skill3"></div>
             <div class="radar-side">
               <div id="skill3-legend" class="skill-legend"></div>
-              <p id="skill3-note" class="tiny muted">
-                按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），
-                以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。
-                各项 pp 按占比分摊到表现分（含 accuracy 与 bonus）。
-              </p>
+              <p id="skill3-note" class="tiny muted"></p>
+            </div>
+          </div>
+          <div id="metrics"></div>
+          <div class="model-details"><div>
+            <span id="recon"></span>
+            <span id="model-note"></span>
             </div>
           </div>
         </article>
 
-        <article class="card mods-card">
+        <article id="mods" class="card mods-card">
           <header class="card-head">
             <h2>Mods 分布</h2>
           </header>
@@ -171,26 +271,7 @@
           <p id="tag-note" class="tiny muted"></p>
         </article>
 
-        <article id="monthly-card" class="card monthly-card">
-          <header class="card-head">
-            <h2>月度 Top200 pp</h2>
-          </header>
-          <div id="monthly-chart" class="chart"></div>
-          <p class="tiny muted">
-            每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和，并加上 bonus pp
-            （416.6667 × (1 − 0.995^N)，N = 当月去重谱面数，最多 1000）。
-          </p>
-        </article>
-
-        <article id="trend-card" class="card trend-card">
-          <header class="card-head">
-            <h2>排名走势</h2>
-          </header>
-          <div id="trend-chart" class="chart"></div>
-          <p class="tiny muted">来自 osu! 资料的 rank_history；越低越好。</p>
-        </article>
-
-        <article class="card dist-card">
+        <article id="distributions" class="card dist-card">
           <header class="card-head">
             <h2>星数分布</h2>
           </header>
@@ -221,12 +302,18 @@
         </article>
       </div>
 
-      <article class="card table-card">
+      <article class="card table-card" id="top-plays">
         <header class="card-head">
           <h2>Top 200 成绩</h2>
+          <button type="button" class="ghost small column-toggle" aria-controls="top-table">全部列</button>
+          <div class="map-controls">
+            <output class="muted tiny" id="map-count" for="map-search"></output>
+            <input type="search" id="map-search" autocomplete="off" spellcheck="false"
+                   placeholder="搜索谱面、曲师、难度或 Mods · Ctrl+F" aria-label="搜索谱面、曲师、难度或 Mods">
+          </div>
         </header>
         <p id="pp-diff-note" class="pp-diff tiny hidden"></p>
-        <div class="table-wrap">
+        <div class="table-wrap" tabindex="0" aria-label="Top 200 成绩">
           <table>
             <thead>
               <tr>
@@ -234,15 +321,21 @@
                 <th>Mods</th>
                 <th class="sortable" data-sort="acc">Acc</th>
                 <th class="sortable" data-sort="pp">总 pp</th>
-                <th>Aim pp</th><th>Speed pp</th><th>Reading pp</th>
-                <th>Acc pp</th><th>IF FC 总 pp</th>
-                <th>Combo</th><th class="sortable" data-sort="miss">Miss</th>
+                <th class="sortable" data-sort="pp_aim">Aim pp</th>
+                <th class="sortable" data-sort="pp_speed">Speed pp</th>
+                <th class="sortable" data-sort="pp_reading">Reading pp</th>
+                <th class="sortable" data-sort="pp_accuracy">Acc pp</th>
+                <th class="sortable" data-sort="pp_fc" title="IF FC 总 pp">IF FC pp</th>
+                <th class="sortable" data-sort="combo">Combo</th>
+                <th class="sortable" data-sort="miss">Miss</th>
                 <th class="sortable" data-sort="date">日期</th>
               </tr>
             </thead>
             <tbody id="top-table"></tbody>
+            <tfoot id="map-empty" class="hidden"><tr><td colspan="15" class="muted">没有匹配的成绩，请尝试其他关键词。</td></tr></tfoot>
           </table>
         </div>
+        <p class="tiny muted table-note">点按或悬停总 pp 查看各项明细。四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。</p>
       </article>
 
       <article id="reconcile-panel" class="card hidden">
@@ -262,97 +355,84 @@
     </section>
   </main>
 
-  <footer class="footer">
-    <span>osu! insight · local first</span>
-    <span>数据来自 osu! API v2 · 估算值均标注可信度</span>
-  </footer>
+  <div id="toast" class="toast hidden" role="status"></div>
 
-  <div id="toast" class="toast hidden"></div>
-
-  <div id="mod-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mod-modal-title">
-    <div class="modal">
-      <header class="modal-head">
-        <h3 id="mod-modal-title">筛选模组</h3>
-        <button id="mod-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
-      </header>
-      <p class="tiny muted">
-        每个模组有两个框：<strong>✓ 只统计包含</strong>该模组、<strong>✗ 只统计不包含</strong>该模组；
-        两个都不选表示可以包含也可以不包含。例如 <strong>✓HR + ✗DT</strong>：统计所有含 HR、
-        不含 DT/NC 的成绩（HRHD、HRFL 等都算）。<strong>全部不选 = 全部成绩</strong>。
-        <code>DT</code> 与 <code>NC</code> 合并在 <code>DT(NC)</code>；<code>CL</code> 是单独的模组。
-      </p>
-      <div id="mod-options" class="mod-options"></div>
-      <p id="mod-hint" class="tiny muted"></p>
+  <dialog id="mod-modal" class="modal" aria-labelledby="mod-modal-title">
+    <header class="modal-head">
+      <h3 id="mod-modal-title">筛选成绩</h3>
+      <button id="mod-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+    </header>
+    <form id="mod-form">
+      <fieldset id="mod-fields">
+        <legend>选择成绩平台</legend>
+        <div class="platform-options">
+          <label><input type="radio" name="platform" value="all" checked><span>全部</span></label>
+          <label><input type="radio" name="platform" value="stable"><span>仅 stable</span></label>
+          <label><input type="radio" name="platform" value="lazer"><span>仅 lazer</span></label>
+        </div>
+        <p class="tiny muted">✓ 必须包含，× 必须排除。不选则不限。DT 与 NC 合并统计。</p>
+        <div id="mod-options" class="mod-options"></div>
+      </fieldset>
+      <p id="mod-hint" class="tiny setup-err" role="alert"></p>
       <div class="modal-actions">
-        <button id="mod-clear" class="ghost" type="button">清空</button>
-        <button id="mod-apply" class="primary" type="button">筛选</button>
+        <button id="mod-clear" class="ghost" type="button">重置</button>
+        <button id="mod-cancel" class="ghost" type="button">取消</button>
+        <button id="mod-apply" class="primary" type="submit">应用筛选</button>
       </div>
-    </div>
-  </div>
+    </form>
+  </dialog>
 
-  <div id="platform-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="platform-modal-title">
-    <div class="modal modal-small">
-      <header class="modal-head">
-        <h3 id="platform-modal-title">选择成绩平台</h3>
-        <button id="platform-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
-      </header>
-      <p class="tiny muted">只统计所选平台的成绩（stable / lazer 按成绩来源区分）。</p>
-      <div class="platform-options">
-        <button type="button" class="platform-btn" data-platform="stable">仅 stable</button>
-        <button type="button" class="platform-btn" data-platform="lazer">仅 lazer</button>
-        <button type="button" class="platform-btn primary" data-platform="all">全部</button>
+  <dialog id="setup-modal" class="modal modal-setup" aria-labelledby="setup-title">
+    <header class="modal-head">
+      <h3 id="setup-title">设置</h3>
+      <button id="setup-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+    </header>
+    <label class="language-setting">
+      <span>界面语言</span>
+      <select id="ui-language" lang="mul">
+        <option value="system">跟随系统</option>
+        <option value="zh_CN" lang="zh-CN">简体中文</option>
+        <option value="zh_TW" lang="zh-TW">繁體中文</option>
+        <option value="en" lang="en">English</option>
+      </select>
+    </label>
+    <header class="modal-head">
+      <h4>在线玩家搜索 <span id="api-badge"></span></h4>
+      <button type="button" class="inline" id="api-toggle" aria-controls="setup-form" aria-expanded="true">收起</button>
+    </header>
+    <form id="setup-form">
+      <p class="tiny muted">凭据仅保存在本机。分析本地成绩和查看演示无需绑定 API。</p>
+      <ol class="setup-steps">
+        <li>登录 osu! 官网，在 <a href="https://osu.ppy.sh/home/account/edit#new-oauth-application" target="_blank" rel="noreferrer">账号设置 → OAuth 应用</a> 新建应用。</li>
+        <li>名称任意，回调地址可填 <code>http://127.0.0.1:8000/callback</code>。</li>
+        <li>将 Client ID 和 Client Secret 填入下方，点击“保存并测试”。</li>
+      </ol>
+      <div class="setup-form">
+        <label>Client ID
+          <input id="setup-client-id" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 12345">
+        </label>
+        <label>Client Secret
+          <input id="setup-client-secret" type="password" autocomplete="off" placeholder="粘贴 Client Secret">
+        </label>
       </div>
-    </div>
-  </div>
-
-  <div id="setup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="setup-title">
-    <div class="modal modal-setup">
+      <p id="setup-api-msg" class="tiny" role="status"></p>
+      <div class="setup-actions">
+        <button id="setup-test" class="primary" type="submit">保存并测试</button>
+      </div>
+    </form>
+    <section class="setup-section">
       <header class="modal-head">
-        <h3 id="setup-title">首次使用引导</h3>
-        <button id="setup-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+        <h4>本地成绩</h4>
+        <button class="inline" type="button" id="setup-check">重新检测</button>
       </header>
-      <p class="tiny muted">
-        osu-insight 可以只分析本地成绩；要搜索任意玩家（API 模式），需要绑定 osu! API 应用。
-        API 绑定信息只保存在本机。
-      </p>
-
       <div id="setup-status" class="setup-status"></div>
-
-      <section class="setup-section">
-        <h4>① 绑定 osu! API（可选，推荐）</h4>
-        <ol class="setup-steps">
-          <li>登录 osu! 官网，打开 <a href="https://osu.ppy.sh/home/account/edit#new-oauth-application" target="_blank" rel="noreferrer">账号设置 → OAuth 应用 → New OAuth Application</a>。</li>
-          <li>名称任意（如 osu-insight），回调地址可填 <code>http://127.0.0.1:8000/callback</code>，不需要额外权限。</li>
-          <li>创建后复制 <strong>Client ID</strong> 与 <strong>Client Secret</strong> 填入下面，点「保存并测试」。</li>
-        </ol>
-        <div class="setup-form">
-          <label>Client ID
-            <input id="setup-client-id" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 12345">
-          </label>
-          <label>Client Secret
-            <input id="setup-client-secret" type="password" autocomplete="off" placeholder="粘贴 Client Secret">
-          </label>
-        </div>
-        <p id="setup-api-msg" class="tiny"></p>
-        <div class="setup-actions">
-          <button id="setup-test" class="primary" type="button">保存并测试</button>
-          <button id="setup-skip" class="ghost" type="button">稍后设置</button>
-        </div>
-      </section>
-
-      <section class="setup-section">
-        <h4>② 本地成绩（可选）</h4>
-        <div id="setup-local" class="setup-local"></div>
-        <p class="tiny muted">
-          首次分析本地成绩时会读取上面的 lazer Realm / stable scores.db；缺失的谱面会自动下载并缓存（需要联网）。
-          使用 stable 成绩时请先打开过 osu!stable 并登录。
-        </p>
-      </section>
-
+      <p class="tiny muted">从 lazer 识别玩家，合并同名的 stable 成绩。缺失的谱面需要联网下载。非默认安装可在桌面版设置里选择目录。</p>
       <div id="setup-foot" class="tiny muted"></div>
-    </div>
-  </div>
-
-  <script src="/static/app.js?v=202612261918"></script>
+    </section>
+  </dialog>
+  <script src="/static/ui.js?v=20261229e"></script>
+  <script src="/static/live.js?v=20261229d"></script>
+  <script src="/static/profile.js?v=20261229d"></script>
+  <script src="/static/app.js?v=20261229d"></script>
 </body>
 </html>

@@ -3,21 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
-
-# Keep child console programs (bridge, CLI helpers) from flashing a
-# console window when the windowed Qt app spawns them on Windows.
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import time
-from pathlib import Path
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
+
+import httpx
 
 from app.bridge import bridge_available, bridge_command
 from app.config import ROOT
 from app.ingest import Bundle
 from app.osu.map_cache import resolve_maps
 
-INPUT_PATH = ROOT / "data" / "api_pp_components_input.json"
-
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 log = logging.getLogger("osu_insight.pp_components")
 
 Progress = Callable[[float, str], None]
@@ -32,7 +29,14 @@ def _stats(score: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None) -> None:
+def enrich_bundle_pp_components(
+    bundle: Bundle,
+    progress: Progress | None = None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    map_client: httpx.Client | None = None,
+    map_progress: Callable[[int, int], None] | None = None,
+) -> None:
     """Attach official pp_aim / pp_speed / pp_reading to API scores.
 
     Local bundles already receive these fields from import_lazer.py. API best
@@ -67,7 +71,18 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
                 stable_index = loaded
         except (OSError, json.JSONDecodeError):
             stable_index = None
-    maps = resolve_maps(beatmap_ids, index=stable_index)
+    def update_maps(done: int, total: int) -> None:
+        if map_progress:
+            map_progress(done, total)
+        if progress and total and (done % 5 == 0 or done == total):
+            progress(0.40 + 0.14 * done / total, f"准备谱面 {done}/{total}")
+
+    maps = resolve_maps(
+        beatmap_ids, index=stable_index, cancelled=cancelled, client=map_client,
+        progress=update_maps,
+    )
+    if cancelled and cancelled():
+        return
     log.info(
         "resolved %d/%d beatmaps in %.1fs",
         len(maps),
@@ -114,12 +129,11 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
     if progress:
         progress(0.55, f"计算官方 pp 分量 {len(payload)} 条")
 
-    INPUT_PATH.write_text(
-        json.dumps({"scores": payload}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # Background searches for separate players can reach this point together.
+    # Use the bridge's stdin so each process gets its own immutable batch.
     result = subprocess.run(
-        bridge_command([str(INPUT_PATH)]),
+        bridge_command([]),
+        input=json.dumps({"scores": payload}),
         capture_output=True,
         text=True,
         encoding="utf-8",

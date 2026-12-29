@@ -1,27 +1,25 @@
-"""Build demo/bundle.json from real .osu files + rosu-pp.
+"""Build demo/bundle.json with synthetic scores on eight ranked beatmaps.
 
-The demo is intentionally *not* a real player: it uses the 2025-10 pp algorithm
-(rosu-pp 4.0.2) and synthetic scores on real ranked beatmaps.  It exists so the
-UI and the whole analysis pipeline can be exercised without OAuth credentials.
-
-Run:  .venv\\Scripts\\python.exe scripts\\make_demo_bundle.py
+Build osu-pp-bridge first. rosu-pp supplies beatmap metadata and a reproducible
+set of synthetic plays. The bundled pp engine scores them offline at build time.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import random
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
-import rosu_pp_py as rosu
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from app.bridge import bridge_command  # noqa: E402
+from app.demo import DEMO_ENGINE  # noqa: E402
 from app.osu.mods import canonical  # noqa: E402
 
 DEMO_DIR = ROOT / "data" / "demo"
@@ -39,9 +37,39 @@ MOD_SETS = [
 
 random.seed(20261113)
 
-# Keep rosu-pp's raw numbers: with these 8 high-star maps the demo profile is a
-# synthetic top player (~14k pp), which keeps the 12* HDDT top play coherent.
-DEMO_PP_SCALE = 1.0
+
+def score_demo(scores: list[dict], attributes: list[dict], files: dict[int, Path]) -> float:
+    """Store the actual per-play result and FC estimate, with no local file paths."""
+    batch = [
+        {
+            "beatmap_path": str(files[s["beatmap_id"]]),
+            "beatmap_id": s["beatmap_id"],
+            "mods_json": json.dumps(s["mods"]),
+            "accuracy": s["accuracy"] / 100,
+            "is_legacy": not s["is_lazer"],
+            **{k: s[k] for k in ("n300", "n100", "n50", "nmiss", "max_combo", "total_score")},
+        }
+        for s in scores
+    ]
+    proc = subprocess.run(
+        bridge_command([]), input=json.dumps({"scores": batch}), capture_output=True,
+        encoding="utf8", timeout=120, check=True,
+    )
+    lookup = {(a["beatmap_id"], a["mods_sig"]): a for a in attributes}
+    for play, result in zip(scores, json.loads(proc.stdout)["results"], strict=True):
+        if result.get("error") or result["beatmap_id"] != play["beatmap_id"]:
+            raise ValueError("Incomplete demo pp batch")
+        for key in ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"):
+            play[key] = result[key]
+        attrs = lookup[play["beatmap_id"], play["mods_sig"]]
+        attrs["star_rating"] = result["stars"]
+        for key in ("max_combo", "aim", "speed", "reading", "flashlight", "slider_factor"):
+            attrs[key] = result[key]
+
+    scores.sort(key=lambda s: s["pp"], reverse=True)
+    for i, score in enumerate(scores):
+        score["weight"] = round(0.95**i, 6)
+    return round(sum(s["pp"] * 0.95**i for i, s in enumerate(scores)), 2)
 
 
 def download(beatmap_id: int) -> Path:
@@ -133,6 +161,10 @@ def rank_letter(accuracy: float, misses: int) -> str:
 
 
 def main() -> None:
+    import rosu_pp_py as rosu
+
+    tag_file = ROOT / "data" / "related_tags.json"
+    tags = json.loads(tag_file.read_text(encoding="utf8")) if tag_file.is_file() else {}
     beatmaps: dict[str, dict] = {}
     attributes: list[dict] = []
     scores: list[dict] = []
@@ -156,6 +188,7 @@ def main() -> None:
         beatmaps[str(map_id)] = {
             "id": map_id,
             "beatmapset_id": set_id,
+            "related_tags": tags.get(str(set_id), []),
             "mode": "osu",
             "status": "ranked",
             "artist": meta.get("Artist") or "Unknown",
@@ -181,14 +214,6 @@ def main() -> None:
         # Vary the mod mix across maps so the distribution chart is not four
         # identical 25% slices.  Freedom Dive is pinned to HDDT so the demo
         # always has one headline play.
-        pool = [
-            ("NM", []),
-            ("HD", ["HD"]),
-            ("HR", ["HR"]),
-            ("HDHR", ["HD", "HR"]),
-            ("DT", ["DT"]),
-            ("HDDT", ["HD", "DT"]),
-        ]
         if map_id == 129891:
             chosen = [
                 ("HDDT", ["HD", "DT"]),
@@ -197,7 +222,7 @@ def main() -> None:
                 ("HR", ["HR"]),
             ]
         else:
-            chosen = random.sample(pool, k=4)
+            chosen = random.sample(MOD_SETS, k=4)
 
         for label, acronyms in chosen:
             mods = canonical(acronyms)
@@ -279,7 +304,10 @@ def main() -> None:
                     "is_lazer": is_lazer,
                     "ended_at": ended.isoformat(timespec="seconds"),
                     "weight": 0.0,
-                    "beatmap": beatmaps[str(map_id)],
+                    # Tags are stored once on the parent beatmap.
+                    "beatmap": {
+                        k: v for k, v in beatmaps[str(map_id)].items() if k != "related_tags"
+                    },
                     "beatmapset": {
                         "artist": beatmaps[str(map_id)]["artist"],
                         "title": beatmaps[str(map_id)]["title"],
@@ -290,14 +318,9 @@ def main() -> None:
                 }
             )
 
-    # weights + profile pp
-    scores.sort(key=lambda s: s["pp"], reverse=True)
-    for score in scores:
-        score["pp"] = round(float(score["pp"]) * DEMO_PP_SCALE, 2)
-    for index, score in enumerate(scores):
-        score["weight"] = round(0.95**index, 6)
-    total_pp = sum(s["pp"] * s["weight"] for s in scores)
-
+    total_pp = score_demo(
+        scores, attributes, {s["beatmap_id"]: DEMO_DIR / f"{s['beatmap_id']}.osu" for s in scores}
+    )
     avg_acc = sum(s["accuracy"] for s in scores) / max(1, len(scores))
     history = []
     for i in range(120):
@@ -319,7 +342,7 @@ def main() -> None:
         "play_time": 1_842_000,
         "level": 108.4,
         "total_hits": 2_100_000,
-        "maximum_combo": 2_345,
+        "maximum_combo": max(s["max_combo"] for s in scores),
         "is_restricted": False,
         "rank_history": history,
         "monthly_playcounts": [
@@ -328,12 +351,10 @@ def main() -> None:
         ],
     }
 
+    history[-1] = user["global_rank"]
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "note": (
-            "Demo bundle: real .osu files, rosu-pp 4.0.2 (2025-10 algorithm), "
-            "synthetic scores. Not a real player."
-        ),
+        "note": f"Synthetic scores on eight ranked maps, scored with {DEMO_ENGINE}.",
         "user": user,
         "beatmaps": beatmaps,
         "scores": scores,

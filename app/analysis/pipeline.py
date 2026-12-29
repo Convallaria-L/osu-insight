@@ -68,7 +68,7 @@ def tag_statistics(rows: list[dict[str, Any]]) -> tuple[int, int, list[dict[str,
                 "count": count,
                 "share": round(count / total_maps, 3),
             }
-            for tag, count in counts.most_common(10)
+            for tag, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
         ]
         if total_maps
         else []
@@ -284,10 +284,7 @@ def analyze(
     if len(valid) < 20:
         warnings.append(f"有效成绩只有 {len(valid)} 条，画像仅作方向参考。")
     if demo or bundle.source == "demo":
-        warnings.append(
-            "当前是演示数据：使用真实 .osu 谱面 + rosu-pp（2025-10 算法）+ 合成成绩，"
-            "不代表任何真实玩家。"
-        )
+        warnings.append("当前是演示数据：玩家、成绩和对比样本均为合成示例。")
 
     return {
         "user": {
@@ -295,6 +292,7 @@ def analyze(
             "username": bundle.user.get("username"),
             "country_code": bundle.user.get("country_code"),
             "avatar_url": bundle.user.get("avatar_url"),
+            "cover_url": bundle.user.get("cover_url"),
             "pp": _r(bundle.user.get("pp")),
             "global_rank": bundle.user.get("global_rank"),
             "country_rank": bundle.user.get("country_rank"),

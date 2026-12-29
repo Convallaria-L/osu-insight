@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
@@ -118,3 +117,20 @@ def test_download_map_retries_transient_rate_limit(dirs, monkeypatch):
     assert found == cache / "42.osu"
     assert found.exists()
     assert not responses
+
+
+def test_cancel_skips_pending_comparison_downloads(dirs):
+    import threading
+    import httpx
+
+    calls = []
+    stop = threading.Event()
+    def download(request):
+        assert "Authorization" not in request.headers
+        calls.append(request.url.path)
+        stop.set()
+        return httpx.Response(200, content=b"osu file format v14\n" + b"x"*1000)
+
+    with httpx.Client(transport=httpx.MockTransport(download)) as session:
+        paths = map_cache.resolve_maps([1,2,3,4], workers=1, cancelled=stop.is_set, client=session)
+    assert len(calls) == 1 and len(paths) == 1

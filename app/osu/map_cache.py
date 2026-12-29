@@ -14,16 +14,18 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
-from app.config import ROOT
+from app.config import APP_VERSION, ROOT
 
 OFFLINE_MAPS = ROOT / "data" / "offline_maps"
 MAP_CACHE = ROOT / "data" / "lazer_maps"
-USER_AGENT = "osu-insight/0.2 (beatmap cache)"
+USER_AGENT = f"osu-insight/{APP_VERSION} (beatmap cache)"
 
 DEFAULT_WORKERS = max(1, int(os.environ.get("OSU_INSIGHT_MAP_WORKERS", "6")))
 MIN_OSU_BYTES = 500
@@ -49,7 +51,7 @@ def cached_map(beatmap_id: int, index: dict[str, str] | None = None) -> Path | N
     return None
 
 
-def download_map(beatmap_id: int) -> Path | None:
+def download_map(beatmap_id: int, *, client: httpx.Client | None = None) -> Path | None:
     """Fetch one .osu into the download cache. Never raises.
 
     The website can transiently return 429/5xx or drop a connection when a
@@ -60,7 +62,8 @@ def download_map(beatmap_id: int) -> Path | None:
     content: bytes | None = None
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
-            response = httpx.get(
+            request = client.get if client is not None else httpx.get
+            response = request(
                 f"https://osu.ppy.sh/osu/{beatmap_id}",
                 timeout=30,
                 headers={"User-Agent": USER_AGENT},
@@ -94,12 +97,15 @@ def download_map(beatmap_id: int) -> Path | None:
         return None
 
     MAP_CACHE.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(".osu.part")
+    # Two background analyses can be resolving the same map simultaneously.
+    temp = target.with_suffix(f".{uuid4().hex}.part")
     try:
         temp.write_bytes(content)
         temp.replace(target)
     except OSError:
-        return None
+        return cached_map(beatmap_id)
+    finally:
+        temp.unlink(missing_ok=True)
     return target
 
 
@@ -109,6 +115,9 @@ def resolve_maps(
     index: dict[str, str] | None = None,
     allow_download: bool = True,
     workers: int = DEFAULT_WORKERS,
+    cancelled: Callable[[], bool] | None = None,
+    client: httpx.Client | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict[int, Path]:
     """Resolve many beatmap ids, downloading the missing ones concurrently."""
     resolved: dict[int, Path] = {}
@@ -121,12 +130,22 @@ def resolve_maps(
         elif allow_download:
             pending.append(beatmap_id)
 
+    total = len(resolved) + len(pending)
+    if progress:
+        progress(len(resolved), total)
     if not pending:
         return resolved
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending)))) as pool:
-        futures = {pool.submit(download_map, beatmap_id): beatmap_id for beatmap_id in pending}
-        for future in as_completed(futures):
+        def resolve_one(beatmap_id):
+            if cancelled and cancelled():
+                return None
+            if client is not None:
+                return download_map(beatmap_id, client=client)
+            return download_map(beatmap_id)
+
+        futures = {pool.submit(resolve_one, beatmap_id): beatmap_id for beatmap_id in pending}
+        for remaining, future in enumerate(as_completed(futures), 1):
             beatmap_id = futures[future]
             try:
                 path = future.result()
@@ -134,5 +153,7 @@ def resolve_maps(
                 path = None
             if path:
                 resolved[beatmap_id] = path
+            if progress and not (cancelled and cancelled()):
+                progress(total - len(pending) + remaining, total)
 
     return resolved

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from html import escape
 from typing import Any, Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -18,22 +19,126 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
     QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
     QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from app.config import ROOT
+from app.config import ASSET_ROOT
 from desktop import theme
 from desktop.i18n import t as tr
+from desktop.terms import STAR_COLORS, mod_parts, mod_text, tag_text
 
-ICON_DIR = ROOT / "web" / "icons" / "mods"
+ICON_DIR = ASSET_ROOT / "web" / "icons" / "mods"
 _ICON_CACHE: dict[str, QPixmap] = {}
+
+
+class MenuPicker(QComboBox):
+    """The application stylesheet suppresses Windows' default combo arrow."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(theme.MUTED), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        x, y = self.width() - 15, self.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+        p.end()
+
+
+class RankItem(QTableWidgetItem):
+    """Keep the original score rank visible while Qt moves whole rows."""
+
+    def __init__(self, position: int, search: str) -> None:
+        super().__init__(str(position))
+        self.position = self.order = position
+        self.search = search
+        self.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFlags(Qt.ItemFlag.ItemIsEnabled)
+
+    def __lt__(self, other) -> bool:
+        return self.order < other.order
+
+
+class ScoreTitle(QLabel):
+    """Keep both the beatmap and its difficulty readable as the table resizes."""
+
+    def __init__(self, play: dict):
+        super().__init__()
+        self.map_id = int(play.get("beatmap_id") or 0)
+        self.title = str(play.get("title") or "—")
+        artist, version = play.get("artist"), play.get("version")
+        self.artist, self.version = artist or "", version or ""
+        self.detail = " · ".join(filter(None, (self.artist, f"[{version}]" if version else "")))
+        extra = [str(play["rank"])] if play.get("rank") else []
+        if play.get("length"):
+            minutes, seconds = divmod(int(play["length"]), 60)
+            extra.append(f"{minutes}:{seconds:02}")
+        lines = [s for s in (self.title, self.detail, " · ".join(extra)) if s]
+        self.setAccessibleName("\n".join(lines))
+        self.setToolTip("<qt>" + "<br>".join(map(escape, lines)) + "</qt>")
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setOpenExternalLinks(self.map_id > 0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setStyleSheet("background: transparent;")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.size().width() == event.oldSize().width():
+            return
+        width = max(1, self.contentsRect().width() - 2)
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPixelSize(13)
+        title = escape(QFontMetrics(font).elidedText(self.title, Qt.TextElideMode.ElideRight, width))
+        style = f"color:{theme.TEXT};text-decoration:none;font-size:13px;font-weight:700;"
+        if self.map_id > 0:
+            link = f"<a href='https://osu.ppy.sh/b/{self.map_id}' style='{style}'>{title}</a>"
+        else:
+            link = f"<span style='{style}'>{title}</span>"
+        font.setBold(False)
+        font.setPixelSize(12)
+        metrics = QFontMetrics(font)
+        detail = self.detail
+        if metrics.horizontalAdvance(detail) > width:
+            if self.artist and self.version:
+                budget = max(1, width - metrics.horizontalAdvance(" · []") - 3)
+                share = max(budget * 2 // 5, budget - metrics.horizontalAdvance(self.version))
+                artist = metrics.elidedText(self.artist, Qt.TextElideMode.ElideRight, share)
+                room = max(1, budget - metrics.horizontalAdvance(artist))
+                diff = metrics.elidedText(self.version, Qt.TextElideMode.ElideMiddle, room)
+                detail = f"{artist} · [{diff}]"
+            else:
+                detail = metrics.elidedText(detail, Qt.TextElideMode.ElideMiddle, width)
+        if detail:
+            link += f"<br><span style='color:{theme.MUTED};font-size:12px;'>{escape(detail)}</span>"
+        self.setText(link)
+
+
+class ScoreTable(QTableWidget):
+    """Stretch the title when possible, but keep it readable on small screens."""
+
+    MIN_TITLE_WIDTH = 185
+    viewportWidthChanged = Signal()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.viewportWidthChanged.emit()
+        self.fit_title()
+
+    def fit_title(self) -> None:
+        if self.columnCount() > 1:
+            fixed = self.horizontalHeader().length() - self.columnWidth(1)
+            self.setColumnWidth(1, max(self.MIN_TITLE_WIDTH, self.viewport().width() - fixed))
 
 
 def fmt_int(value: Any) -> str:
@@ -48,6 +153,27 @@ def fmt_pp(value: Any) -> str:
         return f"{float(value):,.0f}"
     except (TypeError, ValueError):
         return "—"
+
+
+def score_pp_tip(play: dict) -> str:
+    """Show precise score values even when the component columns are collapsed."""
+    total = play.get("pp")
+    if total is None:
+        total = play.get("engine_pp")
+    lines = [f"{tr('总 pp')}   {total:,.2f}"] if total is not None else []
+    for key, name in (
+        ("pp_aim", "Aim pp"), ("pp_speed", "Speed pp"),
+        ("pp_reading", "Reading pp"), ("pp_accuracy", "Acc pp"),
+    ):
+        value = play.get(key)
+        if value is not None:
+            lines.append(f"{tr(name)}   {value:,.2f}")
+    fc = play.get("pp_fc")
+    if fc is not None:
+        delta = fc - total if total is not None else 0
+        change = f"  ({delta:+,.2f})" if abs(delta) >= 0.005 else ""
+        lines.append(f"{tr('IF FC 总 pp')}   {fc:,.2f}{change}")
+    return "\n".join(lines)
 
 
 def fmt_date(value: Any) -> str:
@@ -102,9 +228,9 @@ def metric_card(title: str, value: str, sub: str = "") -> QFrame:
     layout.addWidget(label(tr(title), role="metricTitle"))
     value_label = label(value, role="metricValue")
     layout.addWidget(value_label)
-    sub_label = label(tr(sub), role="metricSub", wrap=True)
-    sub_label.setVisible(bool(sub))
-    layout.addWidget(sub_label)
+    if sub:
+        # Calling show() on a parentless label briefly creates a top-level window.
+        layout.addWidget(label(tr(sub), role="metricSub", wrap=True))
     layout.addStretch(1)
     return frame
 
@@ -164,61 +290,124 @@ def pill(text: str, kind: str = "default", *, rounded: bool = False) -> QLabel:
     return widget
 
 
-def mod_icon_pixmaps(mod_id: str, height: int = 16) -> list[QPixmap]:
-    acronyms = ["DT", "NC"] if str(mod_id) == "DT(NC)" else [str(mod_id)]
-    pixmaps: list[QPixmap] = []
-    for acronym in acronyms:
-        pixmap = _ICON_CACHE.get(acronym)
-        if pixmap is None:
-            path = ICON_DIR / f"{acronym}.png"
-            pixmap = QPixmap(str(path)) if path.exists() else QPixmap()
-            _ICON_CACHE[acronym] = pixmap
-        if pixmap.isNull():
-            continue
-        pixmaps.append(
-            pixmap.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
+def _mod_pixmap(key: str) -> QPixmap:
+    # The only valid asset names are short alphanumeric acronyms.
+    if not key.isascii() or not key.isalnum() or not 2 <= len(key) <= 3:
+        return QPixmap()
+    if key not in _ICON_CACHE:
+        path = ICON_DIR / f"{key}.png"
+        _ICON_CACHE[key] = QPixmap(str(path)) if path.is_file() else QPixmap()
+    return _ICON_CACHE[key]
+
+
+def mod_boxes(mods: str, rect: QRectF, height=19):
+    parts = mod_parts(mods)
+    gap = 3
+    width = max(1.0, min(height * 10 / 7, (rect.width()-gap*(len(parts)-1)) / len(parts)))
+    h = min(height, width * 0.7)
+    for i, key in enumerate(parts):
+        yield key, QRectF(rect.x() + i * (width + gap), rect.center().y() - h/2, width, h)
+
+
+def draw_mods(p: QPainter, mods: str, rect: QRectF, height=19):
+    p.save()
+    p.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    for key, box in mod_boxes(mods, rect, height):
+        image = _mod_pixmap(key)
+        if not image.isNull():
+            p.drawPixmap(box, image, QRectF(image.rect()))
+        else:
+            p.setPen(QPen(QColor(theme.LINE), 1))
+            p.setBrush(QColor(theme.FLOOR))
+            p.drawRoundedRect(box, 5, 5)
+            p.setPen(QColor(theme.MUTED))
+            f = QFont("Segoe UI")
+            f.setPixelSize(max(7, min(11, int(box.height() * .62))))
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, key)
+    p.restore()
+
+
+def mod_hit(mods: str, box: QRectF, pos, height=19) -> str:
+    for key, rect in mod_boxes(mods, box, height):
+        if rect.contains(QPointF(pos)):
+            return mod_text(key)
+    return mod_text(mods)
+
+
+class ModDelegate(QStyledItemDelegate):
+    """Keep the searchable value in the model and paint icons only in visible cells."""
+
+    def paint(self, painter, option, index):
+        rect = QRectF(option.rect).adjusted(4, 0, -3, -1)
+        draw_mods(painter, str(index.data() or "NM"), rect)
+        painter.save()
+        painter.setPen(QColor(theme.LINE))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+        painter.restore()
+
+    def helpEvent(self, event, view, option, index):  # noqa: N802
+        if event.type() == QEvent.Type.ToolTip:
+            rect = QRectF(option.rect).adjusted(4, 0, -3, -1)
+            QToolTip.showText(event.globalPos(), mod_hit(str(index.data()), rect, event.pos()), view)
+            return True
+        return super().helpEvent(event, view, option, index)
+
+
+class ModIcons(QWidget):
+    def __init__(self, value, height):
+        super().__init__()
+        self.mods = value
+        self.icon_size = height
+        self.setAccessibleName(mod_text(value))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        n = len(mod_parts(value))
+        self.setFixedSize(math.ceil(n * (height * 10 / 7 + 3)), height + 5)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        draw_mods(p, self.mods, QRectF(self.rect()), self.icon_size)
+        p.end()
+
+    def _show(self, pos):
+        QToolTip.showText(
+            self.mapToGlobal(pos),
+            mod_hit(self.mods, QRectF(self.rect()), pos, self.icon_size),
+            self,
         )
-    return pixmaps
 
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            self._show(event.pos())
+            return True
+        return super().event(event)
 
-def mod_icon_row(mod_id: str, height: int = 16, spacing: int = 3) -> QWidget:
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(spacing)
-    for pixmap in mod_icon_pixmaps(mod_id, height):
-        icon = QLabel()
-        icon.setPixmap(pixmap)
-        layout.addWidget(icon)
-    layout.addStretch(1)
-    return widget
+    def mousePressEvent(self, event):
+        self._show(event.position().toPoint())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), mod_text(self.mods), self)
 
 
 def chip(mod_id: str, *, include: bool, prefix: str = "含") -> QWidget:
-    """Result-card chip: text + mod icons (frame so it renders in layouts)."""
     kind = "dt" if include else "off"
     text_color = theme.PINK_SOFT if include else theme.RED
     widget = QFrame()
     widget.setObjectName("chip")
-    widget.setStyleSheet(
-        "QFrame#chip { border-radius: 6px; " + pill_style(kind) + " }"
-    )
+    widget.setStyleSheet("QFrame#chip { border-radius: 6px; " + pill_style(kind) + " }")
     widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     layout = QHBoxLayout(widget)
-    layout.setContentsMargins(6, 2, 6, 2)
-    layout.setSpacing(3)
-    text = QLabel(f"{tr(prefix)} {mod_id}")
-    text.setStyleSheet(
-        f"background: transparent; border: none; font-size: 11px; font-weight: 700; color: {text_color};"
-    )
+    layout.setContentsMargins(6, 2, 4, 2)
+    layout.setSpacing(4)
+    text = QLabel(tr(prefix))
+    text.setStyleSheet(f"background:transparent; border:none; font-size:11px; color:{text_color};")
     layout.addWidget(text)
-    for acronym in (["DT", "NC"] if mod_id == "DT(NC)" else [mod_id]):
-        pixmap = mod_icon_pixmaps(acronym, 14)
-        if pixmap:
-            icon = QLabel()
-            icon.setPixmap(pixmap[0])
-            icon.setStyleSheet("background: transparent; border: none;")
-            layout.addWidget(icon)
+    layout.addWidget(ModIcons(mod_id, 16))
     return widget
 
 
@@ -299,20 +488,13 @@ class RadarChart(QWidget):
             painter.setBrush(QColor(theme.PINK))
             painter.drawEllipse(point, 7.0, 7.0)
 
-            label_text = (
-                f"{'+' if ox or oy else ''}"
-                f"{'AIM' if abs(oy) > abs(ox) * 0.6 else 'SPEED' if ox < 0 else 'READING'}"
-            )
-            if abs(ox) < 0.08 and abs(oy) < 0.08:
-                label_text = tr("居中")
-            painter.setPen(QColor(theme.BLUE))
-            painter.setFont(self._font(10))
-            painter.drawText(QPointF(point.x() + 10, point.y() - 8), label_text)
+            # The legend already gives exact shares. Keep the point unobscured.
 
         # center marker + label
         painter.setPen(QPen(QColor(theme.MUTED), 1.5))
         painter.setBrush(QColor(theme.INPUT_BG))
-        painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+        if not share_values or abs(ox) + abs(oy) > .12:
+            painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
         painter.setPen(QColor(theme.MUTED))
         painter.setFont(self._font(9))
         painter.drawText(
@@ -321,7 +503,8 @@ class RadarChart(QWidget):
             "CENTER",
         )
 
-        # axis labels: bold text + pink-soft percentages (web .vertex / .vertex-pct)
+        # Use the same axis colors as the personal ring and peer histogram.
+        axis_colors = {"aim":theme.ACCENT, "speed":theme.PURPLE, "reading":theme.AQUA}
         for axis in ("aim", "speed", "reading"):
             vx, vy = self._VERTICES[axis]
             lx, ly = cx + vx * radius * 1.20, cy + vy * radius * 1.20
@@ -344,7 +527,7 @@ class RadarChart(QWidget):
                 pct_rect = QRectF(lx, ly - 1, 70, 16)
                 pct_align = Qt.AlignmentFlag.AlignLeft
             painter.setFont(self._font(10))
-            painter.setPen(QColor(theme.PINK_SOFT))
+            painter.setPen(QColor(axis_colors[axis]))
             painter.drawText(pct_rect, pct_align, percent)
         painter.end()
 
@@ -352,15 +535,60 @@ class RadarChart(QWidget):
 class BarList(QWidget):
     """Horizontal share bars (mods / tags), styled like web .bar-row."""
 
-    ROW = 28
+    ROW = 30
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, mods=False) -> None:
         super().__init__(parent)
+        self.mods = mods
+        self.active = 0
         self._rows: list[tuple[str, float]] = []
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+
+    def _label(self, index, pos=None):
+        name, value = self._rows[index]
+        if self.mods:
+            text = (mod_hit(name, QRectF(0, index*self.ROW + 4, 96, self.ROW - 6), pos)
+                    if pos else mod_text(name))
+        else:
+            text = tag_text(name)[1]
+        return f"{text}\n{value:.1%}"
+
+    def _reveal(self, pos=None):
+        if not self._rows:
+            return
+        point = pos or self.rect().topLeft() + QPoint(8, (self.active+1) * self.ROW)
+        QToolTip.showText(self.mapToGlobal(point), self._label(self.active, pos), self)
+        self.update()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._rows:
+            self.active = min(max(0, event.pos().y() // self.ROW), len(self._rows) - 1)
+            self._reveal(event.pos())
+            return True
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        self.active = max(0, min(int(event.position().y()) // self.ROW, len(self._rows)-1))
+        self._reveal(event.position().toPoint())
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self._reveal()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and self._rows:
+            self.active = (self.active + (1 if event.key() == Qt.Key.Key_Down else -1)) % len(self._rows)
+            self._reveal()
+            return
+        super().keyPressEvent(event)
 
     def set_rows(self, rows: list[tuple[str, float]]) -> None:
         self._rows = [(str(name), float(value or 0)) for name, value in rows]
+        self.active = 0
+        self.setAccessibleName(" · ".join(self._label(i) for i in range(len(rows))))
         self.setFixedHeight(max(28, len(self._rows) * self.ROW + 4))
         self.update()
 
@@ -376,7 +604,7 @@ class BarList(QWidget):
             painter.end()
             return
         maximum = max((value for _, value in self._rows), default=0.001) or 0.001
-        label_w, value_w = 96, 42
+        label_w, value_w = (96 if self.mods else min(200, max(125, width // 4))), 42
         track_x = label_w + 8
         track_w = max(40, width - track_x - value_w - 10)
         bar_h = 8
@@ -386,14 +614,19 @@ class BarList(QWidget):
         value_font.setPixelSize(12)
         for index, (name, share) in enumerate(self._rows):
             y = index * self.ROW + 4
-            painter.setPen(QColor(theme.MUTED))
+            if self.hasFocus() and self.active == index:
+                painter.setPen(QPen(QColor(theme.ACCENT), 1))
+                painter.setBrush(QColor(theme.HOVER_BG))
+                painter.drawRoundedRect(QRectF(0.5, y - 1, width-1, self.ROW - 4), 5, 5)
+            painter.setPen(QColor(theme.TEXT))
             painter.setFont(label_font)
-            painter.drawText(
-                QRectF(0, y, label_w, self.ROW - 6),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                name,
-            )
-            track_y = y + 9
+            box = QRectF(0, y, label_w, self.ROW - 6)
+            if self.mods:
+                draw_mods(painter, name, box)
+            else:
+                text = QFontMetrics(label_font).elidedText(tag_text(name)[0], Qt.TextElideMode.ElideRight, label_w)
+                painter.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            track_y = y + (self.ROW - 6 - bar_h) / 2
             painter.setPen(QPen(QColor(theme.TRACK_BORDER), 1))
             painter.setBrush(QColor(theme.TRACK))
             painter.drawRoundedRect(QRectF(track_x, track_y, track_w, bar_h), 4, 4)
@@ -452,28 +685,32 @@ class LineChart(QWidget):
         self.update()
 
     def _accent(self) -> QColor:
-        return QColor(theme.BLUE if self._color == "blue" else theme.PINK)
+        return QColor(theme.BLUE if self._color == "blue" else theme.ACCENT)
 
     def _plot_rect(self) -> QRectF:
-        return QRectF(48, 12, max(40, self.width() - 64), max(40, self.height() - 40))
+        biggest = max((abs(value) for _, value in self._points), default=0)
+        left = 66 if biggest >= 100000 else 48
+        return QRectF(left, 10, max(40, self.width() - left - 12), max(40, self.height() - 36))
 
-    def _range(self) -> tuple[float, float]:
+    def _range(self) -> tuple[float, float, int]:
         values = [value for _, value in self._points]
         low, high = min(values), max(values)
-        span = high - low or 1.0
-        # monthly chart leaves a little head/foot room (web 15% padding)
-        pad = 0.15 if self._area else 0.0
-        if pad:
-            low = max(0.0, low - span * pad)
-            high = high + span * pad
-        return low, high
+        raw = max(1, (high-low) / 3)
+        scale = 10 ** math.floor(math.log10(raw))
+        interval = next(n * scale for n in (1, 2, 5, 10) if n * scale >= raw)
+        first = math.floor(low / interval) * interval
+        last = math.ceil(high / interval) * interval
+        if first == last:
+            first, last = max(0, first-interval), last+interval
+        steps = int((last-first) / interval)
+        return first, last, steps
 
     def _coords(self) -> list[QPointF]:
         points = self._points
         rect = self._plot_rect()
         if len(points) < 2:
             return []
-        low, high = self._range()
+        low, high, _ = self._range()
         span = high - low or 1.0
         coords = []
         for index, (_, value) in enumerate(points):
@@ -497,24 +734,23 @@ class LineChart(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("无数据"))
             painter.end()
             return
-        low, high = self._range()
+        low, high, steps = self._range()
         tick_font = QFont("Segoe UI")
-        tick_font.setPixelSize(9)
-        for step in range(4):
-            y = rect.top() + rect.height() * step / 3
-            painter.setPen(QPen(QColor(theme.GRID), 1))
+        tick_font.setPixelSize(11)
+        for step in range(steps + 1):
+            y = rect.top() + rect.height() * step / steps
+            painter.setPen(QPen(QColor(theme.GRID), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
-            tick = low + (high - low) * (step / 3 if self._invert_y else 1 - step / 3)
+            tick = low + (high - low) * (step / steps if self._invert_y else 1 - step / steps)
+            if self._invert_y and tick < 1:
+                continue
             painter.setPen(QColor(theme.TICK))
             painter.setFont(tick_font)
             painter.drawText(
                 QRectF(0, y - 7, rect.left() - 6, 14),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{tick:,.0f}",
+                ("#" if self._invert_y else "") + f"{tick:,.0f}",
             )
-        # left axis line
-        painter.setPen(QPen(QColor(theme.AXIS), 1))
-        painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.left(), rect.bottom()))
 
         coords = self._coords()
         accent = self._accent()
@@ -525,28 +761,34 @@ class LineChart(QWidget):
                 area.lineTo(point)
             area.lineTo(QPointF(coords[-1].x(), rect.bottom()))
             area.closeSubpath()
+            gradient = QLinearGradient(0, rect.top(), 0, rect.bottom())
             fill = QColor(accent)
-            fill.setAlphaF(0.12)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(fill)
-            painter.drawPath(area)
+            fill.setAlphaF(0.29)
+            gradient.setColorAt(0, fill)
+            fill.setAlphaF(0.01)
+            gradient.setColorAt(1, fill)
+            painter.fillPath(area, gradient)
 
-        painter.setPen(QPen(accent, 2))
+        painter.setPen(QPen(accent, 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for index in range(1, len(coords)):
-            painter.drawLine(coords[index - 1], coords[index])
+        painter.drawPolyline(coords)
         painter.setPen(Qt.PenStyle.NoPen)
+        halo = QColor(accent)
+        halo.setAlphaF(.23)
+        endpoint = coords[self._hover] if 0 <= self._hover < len(coords) else coords[-1]
+        painter.setBrush(halo)
+        painter.drawEllipse(endpoint, 8, 8)
         painter.setBrush(accent)
-        for point in coords:
-            painter.drawEllipse(point, 2.8, 2.8)
+        painter.setPen(QPen(QColor(theme.PANEL), 1.5))
+        painter.drawEllipse(endpoint, 4.5, 4.5)
         if 0 <= self._hover < len(coords):
             point = coords[self._hover]
             painter.setPen(QPen(QColor(theme.PINK), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(point.x(), rect.top()), QPointF(point.x(), rect.bottom()))
 
-        # x labels (max ~6)
         count = len(self._points)
-        stride = max(1, math.ceil(count / 6))
+        ticks = min(count - 1, max(1, min(5, int(rect.width() / 86))))
         painter.setFont(tick_font)
         painter.setPen(QColor(theme.TICK))
 
@@ -561,10 +803,10 @@ class LineChart(QWidget):
                 text,
             )
 
-        for index in range(0, count, stride):
-            draw_x_label(coords[index].x(), self._points[index][0])
-        if (count - 1) % stride:
-            draw_x_label(coords[-1].x(), self._points[-1][0])
+        for step in range(ticks + 1):
+            index = round((count - 1) * step / ticks)
+            text = self._points[index][0]
+            draw_x_label(coords[index].x(), text[5:].replace("-", "/") if self._invert_y else text)
         painter.end()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -815,29 +1057,9 @@ class StarRatingDelegate(QStyledItemDelegate):
     below 6.5★ and yellow (osu!'s Yellow #ffcc22) from 6.5★ upwards.
     """
 
-    _STOPS: list[tuple[float, str]] = [
-        (0.1, "#4290fb"),
-        (1.25, "#4fc0ff"),
-        (2.0, "#4fffd5"),
-        (2.5, "#7cff4f"),
-        (3.3, "#f6f05c"),
-        (4.2, "#ff8068"),
-        (4.9, "#ff4e6f"),
-        (5.8, "#c645b8"),
-        (6.7, "#6563de"),
-        (7.7, "#18158e"),
-        (9.0, "#000000"),
-        (10.0, "#000000"),
-    ]
-
-    # osu.Game OsuColour.STAR_DIFFICULTY_TEXT_SPECTRUM (>= 9★).
-    _TEXT_STOPS: list[tuple[float, str]] = [
-        (9.0, "#f6f05c"),
-        (9.9, "#ff8068"),
-        (10.6, "#ff4e6f"),
-        (11.5, "#c645b8"),
-        (12.4, "#6563de"),
-    ]
+    # Both views use the same difficulty / high-star text spectra.
+    _STOPS = STAR_COLORS["background"]
+    _TEXT_STOPS = STAR_COLORS["text"]
 
     @staticmethod
     def _rgb(hex_color: str) -> tuple[int, int, int]:

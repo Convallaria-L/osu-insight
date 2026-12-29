@@ -7,9 +7,13 @@ their respective owners.
 
 ## Mod icons
 
-The 59 PNG mod icons under `web/icons/mods/` come from the osu! wiki, e.g.:
+The 69 PNG mod icons under `web/icons/mods/` are supplied by the osu! wiki
+contributors. The additional lazer icons are unchanged. The UI scales the
+images to fit tables and charts.
 
-- <https://osu.ppy.sh/wiki/en/Gameplay/Game_modifier>
+- [Game modifiers](https://osu.ppy.sh/wiki/en/Gameplay/Game_modifier)
+- [Lazer mod images](https://github.com/ppy/osu-wiki/tree/master/wiki/Gameplay/Game_modifier_%28lazer%29/img/mods)
+- [Official mod names](https://github.com/ppy/osu-web/blob/master/database/mods.json)
 
 The osu! wiki content is published under **Creative Commons
 Attribution-NonCommercial 4.0** (`LICENSE.md` in

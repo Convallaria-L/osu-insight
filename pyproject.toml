@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osu-insight"
-version = "0.2.1"
-description = "Analyze osu! scores and player skill: official pp, six-axis profile, top plays."
+version = "0.3.2"
+description = "Analyze osu! scores and player skill: pp components, ranked peers and top plays."
 license = {text = "MIT"}
 classifiers = ["License :: OSI Approved :: MIT License"]
 readme = "README.md"
@@ -21,6 +21,7 @@ dependencies = [
 demo = ["rosu-pp-py>=4.0.2"]
 dev = ["pytest>=8", "ruff>=0.6"]
 desktop = ["PySide6>=6.6"]
+webtest = ["playwright>=1.50"]
 
 [tool.setuptools.packages.find]
 include = ["app*", "desktop*"]

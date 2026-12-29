@@ -15,6 +15,7 @@ import uuid
 from app import jobs as job_runner
 from app import services
 from app import setup as setup_state
+from app.comparison import ComparisonTasks
 from app.config import save_settings, settings
 from app.db import Database
 from app.services import ServiceError
@@ -23,11 +24,12 @@ log = logging.getLogger("osu_insight.local_api")
 
 
 class LocalApi:
-    def __init__(self) -> None:
+    def __init__(self, *, database_path: str | None = None) -> None:
         self.settings = settings
-        self.db = Database(self.settings.database_path)
+        self.db = Database(database_path or self.settings.database_path)
         self.db.init()
         self.db.mark_stale_jobs()
+        self.comparisons = ComparisonTasks(self.db, settings)
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ basics
@@ -40,6 +42,9 @@ class LocalApi:
 
     def setup_status(self) -> dict:
         return setup_state.status(self.api_configured)
+
+    def set_local_directory(self, kind: str, directory: str) -> None:
+        setup_state.set_local_directory(kind, directory)
 
     def reconcile(self, user: str):
         try:
@@ -75,6 +80,9 @@ class LocalApi:
 
     def local_players(self) -> list:
         return services.local_players()
+
+    def local_plan(self, mode: str, player: str | None = None) -> dict:
+        return services.local_plan(mode, player)
 
     def local_payload(self, mode: str, player: str | None = None) -> dict:
         return services.local_payload(mode, player)
@@ -138,13 +146,13 @@ class LocalApi:
         self._spawn(worker)
         return {"job_id": job_id, "status": "queued", "demo": is_demo}
 
-    def start_local_import(self, player_id: int | None) -> dict:
+    def start_local_import(self, player_id: int | None, mode: str = "official") -> dict:
         # user_id stays NULL: local players are not rows in `users` (FK target).
         job_id = job_runner.create_local_job(self.db, player_id)
 
         def worker() -> None:
             try:
-                job_runner.run_local_import(self.db, job_id, player_id)
+                job_runner.run_local_import(self.db, job_id, player_id, mode)
             except Exception as exc:  # noqa: BLE001 - surface to the UI
                 log.exception("desktop local import job %s failed", job_id)
                 self.db.update_job(job_id, status="failed", error=str(exc), message="失败")

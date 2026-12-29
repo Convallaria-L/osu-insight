@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from contextlib import asynccontextmanager
+from functools import lru_cache
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -11,9 +11,9 @@ from fastapi.staticfiles import StaticFiles
 
 from app import services
 from app import setup as setup_state
-from app.config import APP_VERSION, ROOT, save_settings, settings
+from app.comparison import ComparisonRequest, ComparisonTasks
+from app.config import APP_VERSION, ASSET_ROOT, save_settings, settings
 from app.db import Database
-from app.demo import DEMO_USER_ID
 from app.jobs import JobManager
 from app.osu.auth import OsuApiError, OsuAuthError, OsuNotFound
 from app.osu.client import OsuClient
@@ -25,7 +25,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("osu_insight")
 
-WEB_DIR = ROOT / "web"
+WEB_DIR = ASSET_ROOT / "web"
 
 
 @asynccontextmanager
@@ -38,20 +38,22 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     app.state.client = client
     app.state.jobs = jobs
+    app.state.comparisons = ComparisonTasks(db, settings)
     log.info(
         "osu-insight ready | api_configured=%s | demo=%s | db=%s",
         client.configured,
-        (ROOT / "demo" / "bundle.json").exists(),
+        (ASSET_ROOT / "demo" / "bundle.json").exists(),
         settings.database_path,
     )
     try:
         yield
     finally:
+        app.state.comparisons.shutdown()
         await jobs.shutdown()
         await client.close()
 
 
-app = FastAPI(title="osu-insight", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="osu-insight", version=APP_VERSION, lifespan=lifespan)
 
 
 @app.exception_handler(OsuAuthError)
@@ -73,6 +75,17 @@ async def _api_error(_: Request, exc: OsuApiError) -> JSONResponse:
 async def meta(request: Request) -> dict:
     db: Database = request.app.state.db
     return services.meta(db, request.app.state.client.configured)
+
+
+@app.get("/api/v1/ui")
+@lru_cache(maxsize=1)
+def interface_catalog() -> dict:
+    """One static vocabulary for both interfaces. Importing it does not require Qt."""
+    from desktop.i18n import language_catalog
+
+    terms = json.loads((WEB_DIR / "terms.json").read_text(encoding="utf-8"))
+    labels = json.loads((WEB_DIR / "labels.json").read_text(encoding="utf-8"))
+    return {**language_catalog(labels), **terms}
 
 
 @app.get("/api/v1/setup")
@@ -120,8 +133,7 @@ async def analyze_player(
     is_demo = demo or user.lower() in {"demo", "demo_player"}
     if not is_demo and not request.app.state.client.configured:
         raise OsuAuthError(
-            "未配置 OSU_CLIENT_ID / OSU_CLIENT_SECRET。"
-            "可以先点「加载演示数据」，或把 OAuth 凭据写入 .env 后重启。"
+            "搜索在线玩家需要绑定 osu! API。请打开「设置」绑定，或先查看演示。"
         )
     if not refresh:
         existing = request.app.state.db.find_user(user)
@@ -134,7 +146,7 @@ async def analyze_player(
 
 
 @app.get("/api/v1/jobs/{job_id}")
-async def get_job(request: Request, job_id: str) -> dict:
+async def get_job(request: Request, job_id: str, since: int = 0) -> dict:
     job = request.app.state.jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job 不存在")
@@ -147,6 +159,7 @@ async def get_job(request: Request, job_id: str) -> dict:
         "user_id": job.get("user_id"),
         "created_at": job.get("created_at"),
         "finished_at": job.get("finished_at"),
+        **({"preview": job["preview"]} if job.get("preview", {}).get("revision", 0) > since else {}),
     }
 
 
@@ -187,6 +200,14 @@ async def local_analysis(
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
+@app.get("/api/v1/local/plan")
+async def local_plan(mode: str = "official", player: str | None = None) -> dict:
+    try:
+        return services.local_plan(mode, player)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
 @app.get("/api/v1/local/mod-filter")
 async def local_mod_filter(
     mode: str = Query(default="official"),
@@ -208,19 +229,21 @@ async def local_players() -> list:
 
 
 @app.post("/api/v1/local/import")
-async def local_import_all(request: Request) -> dict:
+async def local_import_all(request: Request, mode: str = Query("official", pattern="^(official|all)$")) -> dict:
     """First run: discover local lazer/stable players and import all of them."""
     jobs: JobManager = request.app.state.jobs
-    job_id = await jobs.start_local_recompute(None)
+    job_id = await jobs.start_local_recompute(None, mode)
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.post("/api/v1/local/{player}/recompute")
-async def local_recompute(request: Request, player: str) -> dict:
+async def local_recompute(
+    request: Request, player: str, mode: str = Query("official", pattern="^(official|all)$")
+) -> dict:
     if not player.isdigit():
         raise HTTPException(status_code=400, detail="player 必须是数字 user id")
     jobs: JobManager = request.app.state.jobs
-    job_id = await jobs.start_local_recompute(int(player))
+    job_id = await jobs.start_local_recompute(int(player), mode)
     return {"job_id": job_id, "status": "queued"}
 
 
@@ -244,6 +267,25 @@ async def reconcile_report(user: str) -> dict:
 async def get_top_plays(request: Request, user: str) -> dict:
     payload = await get_player(request, user)
     return {"user": payload.get("user"), "top_plays": payload.get("top_plays", [])}
+
+
+@app.post("/api/v1/comparisons")
+async def compare_skills(request: Request, options: ComparisonRequest) -> dict:
+    try:
+        return request.app.state.comparisons.start(options)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/comparisons/{key}")
+async def comparison_status(request: Request, key: str) -> dict:
+    return request.app.state.comparisons.read(key)
+
+
+@app.delete("/api/v1/comparisons/{key}")
+async def cancel_comparison(request: Request, key: str) -> dict:
+    request.app.state.comparisons.cancel(key)
+    return {"ok": True}
 
 
 @app.get("/api/v1/health")

@@ -6,18 +6,22 @@
   const state = {
     meta: null,
     data: null,
-    poll: null,
+    tasks: new Map(),
+    active: null,
+    resultHash: null,
+    scroll: 0,
     localPlayers: [],
     localMode: "official",
     localPlayer: null,
     sortKey: "pp",
     sortDir: -1,
-    lastAction: null,
     reconcile: null,
     current: null,
-    modFilter: [],
-    modSelection: { include: [], exclude: [] },
-    setup: null,
+    modSelection: { include: [], exclude: [], platform: "all" },
+    modRequest: null,
+    binding: false,
+    pendingSearch: null,
+    afterBind: null,
   };
   const STATUS_TEXT = { queued: "排队中", running: "分析中", done: "完成", failed: "失败" };
 
@@ -40,14 +44,16 @@
 
   const fmtDate = (s) => (s ? String(s).slice(0, 10) : "—");
 
-  const fmtTime = (seconds) => {
-    if (!seconds) return "—";
-    return `${fmtInt(Math.round(Number(seconds) / 3600))} 小时`;
+  const generatedTime = value => {
+    const date = new Date(value);
+    if (!value || Number.isNaN(date.valueOf())) return "";
+    return date.toLocaleString("sv-SE", {dateStyle: "short", timeStyle: "short"});
   };
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
       headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(45000),
       ...options,
     });
     let body = {};
@@ -57,113 +63,161 @@
       body = {};
     }
     if (!response.ok) {
-      throw new Error(body.detail || `HTTP ${response.status}`);
+      const error = new Error(body.detail || `HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
     return body;
   }
 
+  const ui = createInterface({$, esc});
+  const {t, modIconsHtml} = ui;
+  const profile = createProfile({
+    $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps,
+  });
+
+  const live = createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage: profile.remoteImage});
+
   function setView(view) {
+    ui.hideTip();
+    if (view !== "loading") $("#live").classList.add("hidden");
+    if (state.view === "dashboard" && view !== "dashboard") state.scroll = window.scrollY;
     state.view = view;
     for (const id of ["home", "loading", "error", "dashboard"]) {
-      const el = $("#" + id);
-      if (el) el.classList.toggle("hidden", id !== view);
+      $("#" + id).classList.toggle("hidden", id !== view);
     }
-    const close = $("#close-view");
-    if (close) close.classList.toggle("hidden", view !== "dashboard");
+    $("#close-view").classList.toggle("hidden", view === "home");
+    $("#sections").classList.toggle("hidden", view !== "dashboard");
+    window.scrollTo(0, 0);
+    if (view === "dashboard") updateSections();
   }
 
-  function updateLoading(pct, message) {
-    const value = Math.max(2, Math.min(100, Number(pct || 0) * 100));
-    $("#progress-bar").style.width = `${value}%`;
-    $("#loading-msg").textContent = message || "处理中";
+  function navigate(hash, replace = false) {
+    if (location.hash === hash && !location.search) return;
+    history[replace ? "replaceState" : "pushState"](null, "", location.pathname + hash);
   }
 
-  function showError(message) {
+  function showError(message, { retry, settings, cache, details } = {}) {
+    state.active = null;
     setView("error");
-    $("#error-msg").textContent = message;
+    if (!details && (message.length > 220 || message.includes("\n"))) {
+      details = message;
+      message = t("请展开错误详情，检查数据后重试。");
+    }
+    state.errorText = message;
+    $("#error-msg").textContent = t(message);
+    $("#error-details").classList.toggle("hidden", !details);
+    $("#error-details").open = false;
+    $("#error-details pre").textContent = details || "";
+    $("#error-retry").classList.toggle("hidden", !retry);
+    $("#error-retry").onclick = retry || null;
+    $("#error-setup").classList.toggle("hidden", !settings);
+    $("#error-cache").classList.toggle("hidden", !cache);
+    $("#error-cache").onclick = cache || null;
+    $("#error-previous").classList.toggle("hidden", !state.data || Boolean(cache));
+    $("#error button:not(.hidden)")?.focus();
   }
 
   let toastTimer = null;
   function toast(message) {
     const el = $("#toast");
-    el.textContent = message;
+    el.dataset.source = message;
+    el.textContent = t(message);
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
   }
 
-  // --- first-run setup guide ------------------------------------------------
-  function setupBadge(ok) {
-    return `<span class="setup-badge ${ok ? "ok" : "warn"}">${ok ? "OK" : "未就绪"}</span>`;
+  function homeHint(message = "", resume = null) {
+    state.pendingSearch = resume;
+    const configured = state.meta?.api_configured;
+    const hint = $("#home-hint");
+    state.hintText = message;
+    hint.textContent = t(message) || (configured
+      ? t("已绑定 osu! API，可直接搜索玩家。")
+      : t("在线搜索需要绑定 osu! API。本地分析和演示可直接使用。"));
+    hint.classList.toggle("setup-err", Boolean(message));
+    $("#setup-link").classList.toggle("hidden", Boolean(configured));
+    $("#setup-link").textContent = resume ? t("绑定并继续") : t("绑定 API");
   }
 
-  function renderSetup(status) {
-    const apiText = status.api_configured
-      ? "已绑定 — 可以搜索任意玩家"
-      : "未绑定 — 只能分析本地成绩";
-    const rows = [
-      ["osu! API", apiText, status.api_configured],
-      ["lazer Realm", status.lazer.available ? status.lazer.path : `未找到（${status.lazer.path}）`, status.lazer.available],
-      ["stable scores.db", status.stable.available ? status.stable.path : `未找到（${status.stable.path}）${status.stable.songs ? "，Songs 目录存在" : ""}`, status.stable.available],
-      ["官方 pp 引擎", status.engine_ready ? "就绪" : "不可用", status.engine_ready],
-    ];
-    $("#setup-status").innerHTML = rows
-      .map(
-        ([label, text, ok]) => `
+  async function checkSetup() {
+    const dialog = $("#setup-modal");
+    try {
+      const status = await api("/api/v1/setup");
+      if (!dialog.open) return;
+      $("#api-badge").textContent = status.api_configured ? t("已绑定") : t("未绑定");
+      $("#api-badge").className = "setup-badge " + (status.api_configured ? "ok" : "warn");
+      const rows = [
+        ["lazer Realm", status.lazer.path, status.lazer.available],
+        ["stable scores.db", status.stable.path, status.stable.available],
+        [t("官方 pp 引擎"), status.engine_ready ? t("就绪") : t("不可用"), status.engine_ready],
+      ];
+      $("#setup-status").innerHTML = rows.map(([label, text, ok]) => `
         <div class="setup-row">
           <span class="setup-row-label">${esc(label)}</span>
           <span class="setup-row-text">${esc(text)}</span>
-          ${setupBadge(ok)}
-        </div>`
-      )
-      .join("");
-    $("#setup-local").innerHTML = `
-      <div class="setup-path"><span>lazer</span><code>${esc(status.lazer.path)}</code>${setupBadge(status.lazer.available)}</div>
-      <div class="setup-path"><span>stable</span><code>${esc(status.stable.path)}</code>${setupBadge(status.stable.available)}</div>`;
-    $("#setup-foot").textContent =
-      `版本 ${status.version} · 数据目录 ${status.home}${status.frozen ? " · 桌面版" : ""} · 配置文件 ${status.settings_file}`;
+          <span class="setup-badge ${ok ? "ok" : "warn"}">${ok ? "OK" : t("未就绪")}</span>
+        </div>`).join("");
+      $("#setup-foot").textContent =
+        t`版本 ${status.version} · 算法 ${status.algorithm_epoch} · 限流 ${status.rate_limit_per_minute}/min\n` +
+        t`配置文件 ${status.settings_file}`;
+    } catch (error) {
+      $("#setup-status").textContent = error.message;
+    }
   }
 
-  async function openSetupModal() {
-    try {
-      state.setup = await api("/api/v1/setup");
-    } catch (error) {
-      toast(error.message);
-      return;
-    }
-    renderSetup(state.setup);
-    $("#setup-client-id").value = "";
-    $("#setup-client-secret").value = "";
-    const msg = $("#setup-api-msg");
-    msg.textContent = state.setup.api_configured
-      ? "当前 API 已绑定；如需更换可重新填写。"
-      : "还未绑定：填入 osu! OAuth 应用的 Client ID / Client Secret。";
-    msg.className = "tiny muted";
-    const button = $("#setup-test");
-    button.disabled = false;
-    button.textContent = "保存并测试";
-    $("#setup-skip").disabled = false;
-    $("#setup-modal").classList.remove("hidden");
-    $("#setup-client-id").focus();
+  function showCredentials(show) {
+    $("#setup-form").classList.toggle("hidden", !show);
+    $("#api-toggle").textContent = show ? t("收起") : state.meta?.api_configured ? t("更换凭据") : t("绑定 API");
+    $("#api-toggle").setAttribute("aria-expanded", String(show));
+    $("#setup-api-msg").textContent = "";
+    if (!show) $("#setup-client-secret").value = "";
+    else $("#setup-client-id").focus();
+  }
+
+  function openSetupModal(resume = null) {
+    state.afterBind = resume || (state.view === "home" ? state.pendingSearch : null);
+    $("#setup-api-msg").textContent = "";
+    $("#setup-form").reset();
+    $("#setup-modal").showModal();
+    const localError = state.view === "error" && location.hash.startsWith("#/local");
+    showCredentials(!state.meta?.api_configured && !localError);
+    if (localError) $("#setup-check").focus();
+    checkSetup();
   }
 
   function closeSetupModal() {
-    $("#setup-modal").classList.add("hidden");
+    if (state.binding) return;
+    state.afterBind = null;
+    $("#setup-client-secret").value = "";
+    $("#setup-modal").close();
   }
 
-  async function bindApiCredentials() {
-    const clientId = $("#setup-client-id").value.trim();
-    const clientSecret = $("#setup-client-secret").value.trim();
+  function setBinding(busy) {
+    state.binding = busy;
+    for (const control of document.querySelectorAll("#setup-form input, #setup-form button, #setup-close, #api-toggle")) {
+      control.disabled = busy;
+    }
+    $("#setup-test").textContent = busy ? t("验证中…") : t("保存并测试");
+  }
+
+  async function bindApiCredentials(event) {
+    event.preventDefault();
+    if (state.binding) return;
+    const id = $("#setup-client-id");
+    const secret = $("#setup-client-secret");
+    const clientId = id.value.trim();
+    const clientSecret = secret.value.trim();
     const msg = $("#setup-api-msg");
-    if (!clientId || !clientSecret) {
-      msg.textContent = "请填写 Client ID 和 Client Secret";
+    if (!/^\d+$/.test(clientId) || !clientSecret) {
+      msg.textContent = !/^\d+$/.test(clientId) ? t("请输入数字 Client ID。") : t("请填写 Client Secret。");
       msg.className = "tiny setup-err";
+      (!/^\d+$/.test(clientId) ? id : secret).focus();
       return;
     }
-    const button = $("#setup-test");
-    button.disabled = true;
-    button.textContent = "验证中…";
-    msg.textContent = "正在向 osu! API 验证凭据…";
+    setBinding(true);
+    msg.textContent = t("正在向 osu! API 验证凭据…");
     msg.className = "tiny muted";
     try {
       await api("/api/v1/setup/api", {
@@ -171,282 +225,348 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ client_id: clientId, client_secret: clientSecret }),
       });
-      msg.textContent = "✓ API 绑定成功，现在可以搜索任意玩家了。";
-      msg.className = "tiny setup-ok";
-      await loadMeta();
-      state.setup = await api("/api/v1/setup");
-      renderSetup(state.setup);
-      toast("osu! API 绑定成功");
-      setTimeout(() => {
-        if (!$("#setup-modal").classList.contains("hidden")) closeSetupModal();
-      }, 900);
     } catch (error) {
-      msg.textContent = `绑定失败：${error.message}`;
+      msg.textContent = t`绑定失败：${error.message}`;
       msg.className = "tiny setup-err";
-    } finally {
-      button.disabled = false;
-      button.textContent = "保存并测试";
+      setBinding(false);
+      secret.focus();
+      secret.select();
+      return;
     }
+    const resume = state.afterBind;
+    setBinding(false);
+    closeSetupModal();
+    if (state.meta) state.meta.api_configured = true;
+    homeHint();
+    toast("osu! API 绑定成功");
+    await loadMeta().catch(error => toast(error.message));
+    if (state.view === "home" || state.view === "dashboard") resume?.();
   }
 
-  async function skipSetup() {
-    const button = $("#setup-skip");
-    button.disabled = true;
-    try {
-      await api("/api/v1/setup/onboarded", { method: "POST" });
-      toast("可以稍后在右上角「设置」里绑定 API");
-      closeSetupModal();
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  function renderHome() {
+  function renderHome(replace = false) {
+    state.active = null;
     setView("home");
-    history.replaceState(null, "", "#/");
-    const input = $("#user-input");
-    if (input) input.value = "";
-    const localBtn = $("#local-btn");
-    if (localBtn) {
-      const players = state.localPlayers || [];
-      localBtn.disabled = !players.length;
-      localBtn.title = players.length
-        ? `合并分析 lazer + stable 成绩（${players.map((p) => p.username).join(" / ")}）`
-        : "未找到本地成绩（client.realm / scores.db）";
-    }
+    navigate("#/", replace);
+    updateActivity();
+    $("#user-input").focus({preventScroll: true});
+    $("#user-input").select();
   }
 
-  // "分析本地成绩": re-read lazer Realm + stable scores.db, merge, recompute pp.
-  async function analyzeLocal() {
-    const players = state.localPlayers || [];
-    const playerId = players.length ? state.localPlayer || players[0].id : null;
-    state.lastAction = () => analyzeLocal();
-    setView("loading");
-    updateLoading(0.04, "合并读取 lazer 与 stable 成绩…");
-    try {
-      // No local import yet (fresh install): discover every lazer player first.
-      const endpoint = playerId
-        ? `/api/v1/local/${encodeURIComponent(playerId)}/recompute`
-        : "/api/v1/local/import";
-      const response = await api(endpoint, { method: "POST" });
-      await pollLocalJob(response.job_id, "official", playerId ? String(playerId) : null);
-    } catch (error) {
-      if (state.view === "loading") showError(error.message);
-    }
+  function resumeResults() {
+    if (!state.data) return;
+    state.active = null;
+    setView("dashboard");
+    navigate(state.resultHash);
+    window.scrollTo(0, state.scroll || 0);
+    updateSections();
   }
 
-  function route() {
-    const raw = (window.location.hash || "").replace(/^#\/?/, "");
-    const [path, queryString] = raw.split("?");
-    const params = new URLSearchParams(queryString || "");
-
-    if (!path) {
-      renderHome();
-      return;
+  function parsePlayer(text) {
+    const raw = String(text ?? "").trim();
+    const profile = raw.match(/^(?:https?:\/\/)?osu\.ppy\.sh\/(?:users|u)\/([^/?#]+)(?:\/[^?#]*)?(?:[?#].*)?$/i);
+    let name = raw;
+    if (profile) {
+      try { name = decodeURIComponent(profile[1]); } catch { return ""; }
     }
-    if (path === "local") {
-      if (!state.meta?.local_available) {
-        toast("还没有本地分析结果，点击主页的「分析本地成绩」");
-        renderHome();
-        return;
-      }
-      loadLocal(
-        params.get("mode") === "all" ? "all" : "official",
-        params.get("player")
-      );
-      return;
-    }
-    if (path === "player") {
-      const user = params.get("user");
-      if (user) {
-        $("#user-input").value = user;
-        analyze(user, user === "demo_player", true);
-        return;
-      }
-      if (state.data && state.current?.kind !== "local") {
-        setView("dashboard");
-        return;
-      }
-      renderHome();
-      return;
-    }
-    renderHome();
+    name = name.replace(/^@+/, "").trim();
+    if (!name || name.length > 64 || /^\.{1,2}$/.test(name) || /[\/\\?#:@\x00-\x1f]/.test(name)) return "";
+    if (/^\d+$/.test(name) && BigInt(name) > 9223372036854775807n) return "";
+    return name;
   }
 
   async function loadMeta() {
-    state.meta = await api("/api/v1/meta");
-    const m = state.meta;
-    const apiState = m.api_configured ? "API 已配置" : "API 未配置";
-    $("#meta-line").textContent = `算法 ${m.algorithm_epoch} · 限流 ${m.rate_limit_per_minute}/min · ${apiState}`;
-    if (m.local_available) {
-      try {
-        const players = await api("/api/v1/local/players");
-        state.localPlayers = Array.isArray(players) ? players : [];
-        populateLocalPlayers();
-      } catch {
-        state.localPlayers = [];
-      }
+    const meta = await api("/api/v1/meta");
+    state.meta = meta;
+    $("#demo-btn").classList.toggle("hidden", meta.demo_available === false);
+    state.localPlayers = meta.local_players || [];
+    if (meta.local_available && !state.localPlayers.length) {
+      state.localPlayers = await api("/api/v1/local/players");
     }
+    populateLocalPlayers();
   }
 
   function populateLocalPlayers() {
     const select = $("#local-player");
-    select.innerHTML = state.localPlayers
-      .map(
-        (p) =>
-          `<option value="${esc(p.id)}">${esc(p.username)} (${fmtInt(p.total_scores)}${
-            p.stable_scores ? ` · stable ${fmtInt(p.stable_scores)}` : ""
-          })</option>`
-      )
-      .join("");
-    select.classList.toggle("hidden", state.localPlayers.length <= 1);
+    select.replaceChildren(...state.localPlayers.map(p => new Option(
+      `${p.username} (${fmtInt(p.total_scores)}${p.stable_scores ? " · stable " + fmtInt(p.stable_scores) : ""})`,
+      p.id
+    )));
+    if (state.localPlayers.some(p => String(p.id) === state.localPlayer)) select.value = state.localPlayer;
+    if (state.localPlayers.length) select.add(new Option(t("重新扫描所有玩家…"), "scan"));
+    select.classList.toggle("hidden", !state.localPlayers.length);
   }
 
-  function pollJob(jobId, name, demo) {
-    return new Promise((resolve, reject) => {
-      let tries = 0;
-      const tick = async () => {
-        try {
-          const job = await api(`/api/v1/jobs/${jobId}`);
-          updateLoading(job.progress, job.message || STATUS_TEXT[job.status] || job.status);
-          if (job.status === "done") {
-            if (state.view === "loading") await loadPlayer(name, demo);
-            resolve();
-            return;
-          }
-          if (job.status === "failed") {
-            if (state.view === "loading") reject(new Error(job.error || "分析失败"));
-            else resolve();
-            return;
-          }
-          tries += 1;
-          if (tries > 900) {
-            reject(new Error("分析超时（超过 12 分钟）"));
-            return;
-          }
-          state.poll = setTimeout(tick, 800);
-        } catch (error) {
-          reject(error);
-        }
-      };
-      tick();
-    }).finally(() => {
-      if (state.poll) {
-        clearTimeout(state.poll);
-        state.poll = null;
+  function taskTime(task) {
+    const seconds = Math.floor((performance.now() - task.started) / 1000);
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(Math.floor(seconds / 60))}:${pad(seconds % 60)}`;
+  }
+
+  function updateActivity() {
+    if (state.view !== "home") return;
+    const area = $("#activity");
+    const entries = new Map();
+    for (const task of [...state.tasks.values()].reverse()) {
+      const status = task.error ? t("查看错误") : task.result ? t("查看结果") : t`查看进度  ${taskTime(task)}`;
+      const subject = task.title && task.subject === "本地成绩" ? t(task.subject) : task.subject;
+      entries.set(task.key, [`${subject} · ${status}`, () => openTask(task)]);
+    }
+    if (state.data) entries.set("previous", [t`继续查看 ${state.current.user}`, resumeResults]);
+    for (const item of [...area.children]) {
+      if (!entries.has(item.dataset.key)) item.remove();
+    }
+    let index = 0;
+    for (const [key, [text, action]] of entries) {
+      let button = area.children[index++];
+      if (button?.dataset.key !== key) {
+        const next = document.createElement("button");
+        next.type = "button";
+        next.dataset.key = key;
+        area.insertBefore(next, button || null);
+        button = next;
       }
-    });
+      button.textContent = text;
+      button.onclick = action;
+    }
+    area.classList.toggle("hidden", entries.size === 0);
   }
 
-  async function analyze(name, demo = false, refresh = false) {
-    const user = String(name || "").trim();
-    if (!user) {
-      toast("先输入一个 osu! 用户名");
-      $("#user-input").focus();
+  function showProgress(task) {
+    const {progress, message, status} = task.job || {};
+    const pct = Math.round(Math.max(0, Math.min(100, Number(progress || 0) * 100)));
+    live.render(task);
+    const busy = !pct;
+    $("#loading-title").textContent = task.preview ? t("正在更新分析") :
+      t(task.title) || t`正在分析玩家 ${task.subject}`;
+    $("#loading-msg").textContent = t(message || STATUS_TEXT[status] || "准备中");
+    $("#elapsed").textContent = (busy ? "" : `${pct}% · `) + taskTime(task);
+    $(".progress").classList.toggle("busy", busy);
+    if (busy) $(".progress").removeAttribute("aria-valuenow");
+    else $(".progress").setAttribute("aria-valuenow", pct);
+    $("#progress-bar").style.width = busy ? "35%" : `${pct}%`;
+  }
+
+  // Every request owns its timer and completion. Only the selected task may
+  // change pages. A background completion just updates the home activity list.
+  function openTask(task, replace = false) {
+    state.active = task;
+    navigate(task.hash, replace);
+    if (!task.error && !task.result) {
+      setView("loading");
+      showProgress(task);
       return;
     }
-    state.lastAction = () => analyze(user, demo, refresh);
-    setView("loading");
-    updateLoading(0.02, "创建任务…");
+    state.active = null;
+    live.leave(task);
+    if (!task.pollId || !task.error) state.tasks.delete(task.key);
+    if (task.error) {
+      showError(task.error, task);
+      return;
+    }
+    const data = task.result;
+    state.data = data;
+    state.scroll = 0;
+    state.sortKey = "pp";
+    state.sortDir = -1;
+    $("#map-search").value = task.liveQuery || "";
+    render(data);
+    if (state.current.kind === "local") {
+      state.localMode = state.current.mode;
+      state.resultHash = localHash(state.localMode, state.localPlayer);
+    } else {
+      state.resultHash = playerHash(state.current.user);
+    }
+    navigate(state.resultHash, true);
+    if (task.liveQuery || task.liveAnchor || task.liveFocus) {
+      jump("top-plays");
+      const anchor = [...$("#top-table").rows].find(row =>
+        !row.classList.contains("hidden") && row.dataset.id === task.liveAnchor);
+      const wrap = $("#top-plays .table-wrap");
+      if (anchor) wrap.scrollTop = anchor.offsetTop - $("thead", wrap).offsetHeight;
+      if (task.liveFocus) $("#map-search").focus({preventScroll:true});
+    }
+    updateSections();
+  }
+
+  async function runTask(spec, execute) {
+    const existing = state.tasks.get(spec.key);
+    if (existing) return openTask(existing);
+    const task = {...spec, started: performance.now()};
+    state.tasks.set(task.key, task);
+    openTask(task);
+    const timer = setInterval(() => {
+      if (state.active === task) showProgress(task);
+      else updateActivity();
+    }, 1000);
     try {
-      const response = await api(
-        `/api/v1/players/${encodeURIComponent(user)}/analyze?demo=${demo ? "true" : "false"}&refresh=${refresh ? "true" : "false"}`,
+      task.result = await execute(task);
+    } catch (error) {
+      task.error = error.message || "任务失败";
+      if (task.pollId) {
+        // Losing a GET response is not a reason to create another import.
+        const pollId = task.pollId;
+        task.retry = () => {
+          state.tasks.delete(task.key);
+          return runTask({...spec, pollId}, execute);
+        };
+      }
+    } finally {
+      clearInterval(timer);
+    }
+    if (state.active === task) openTask(task, true);
+    else updateActivity();
+  }
+
+  async function pollJob(task, jobId) {
+    if (!jobId) throw new Error(t("找不到分析任务，请重试。"));
+    task.pollId = jobId;
+    let failures = 0;
+    while (true) {
+      try {
+        const since = task.preview?.revision ? `?since=${task.preview.revision}` : "";
+        task.job = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}${since}`);
+        if (task.job.preview) {
+          // JSON decoding creates a new object even if only counts changed.
+          const prior = task.preview?.user;
+          if (prior && JSON.stringify(prior) === JSON.stringify(task.job.preview.user)) {
+            task.job.preview.user = prior;
+          }
+          task.preview = task.job.preview;
+        }
+        failures = 0;
+      } catch (error) {
+        if (error.status === 404) {
+          task.pollId = null;
+          throw error;
+        }
+        if (++failures >= 3) throw new Error(t("暂时无法读取进度。重试会重新连接已有任务。"));
+        task.job = {message: "暂时无法读取进度，正在重连…"};
+      }
+      if (state.active === task) showProgress(task);
+      if (task.job.status === "done") return task.job;
+      if (["failed", "cancelled"].includes(task.job.status)) {
+        task.pollId = null;
+        if (task.key === "local" && task.job.message && task.job.message !== "失败" && task.job.error) {
+          task.details = task.job.error;
+          throw new Error(task.job.message);
+        }
+        throw new Error(task.job.error || t("分析失败"));
+      }
+      await new Promise(resolve => setTimeout(resolve, task.preview ? 600 : 350));
+    }
+  }
+
+  const playerHash = user => `#/player?user=${encodeURIComponent(user)}`;
+  const localHash = (mode, player) => `#/local?mode=${mode}${player ? "&player=" + encodeURIComponent(player) : ""}`;
+
+  function analyze(name, refresh = true) {
+    const user = parsePlayer(name);
+    const input = $("#user-input");
+    if (!user) {
+      if (state.view !== "home") renderHome(true);
+      homeHint("请输入用户名、数字 ID 或 osu! 玩家主页链接。");
+      input.focus();
+      input.select();
+      return;
+    }
+    const demo = ["demo", "demo_player"].includes(user.toLowerCase());
+    if (!demo && !state.meta?.api_configured) {
+      if (state.view !== "home") renderHome(true);
+      homeHint("搜索这位玩家需要先绑定 osu! API。", () => analyze(user, refresh));
+      $("#setup-link").focus();
+      return;
+    }
+    homeHint();
+    return runTask({
+      key: demo ? "demo" : `api:${user.toLowerCase()}`,
+      subject: user, hash: playerHash(user),
+      retry: () => analyze(user, refresh), settings: !demo,
+    }, async task => {
+      const response = task.pollId ? {job_id: task.pollId} : await api(
+        `/api/v1/players/${encodeURIComponent(user)}/analyze?demo=${demo}&refresh=${refresh}`,
         { method: "POST" }
       );
-      if (response.status === "cached") {
-        await loadPlayer(user, demo);
-        return;
-      }
-      await pollJob(response.job_id, user, demo);
-    } catch (error) {
-      if (state.view === "loading") showError(error.message);
-    }
-  }
-
-  async function loadPlayer(name, demo = false) {
-    const data = await api(`/api/v1/players/${encodeURIComponent(name)}`);
-    state.data = data;
-    render(data);
-    const user = data.user?.username || name;
-    window.history.replaceState(
-      null,
-      "",
-      `#/player?user=${encodeURIComponent(user)}`
-    );
-    if (demo) {
-      $("#demo-banner").classList.remove("hidden");
-    }
-  }
-
-  async function loadLocal(mode = "official", playerId = null) {
-    const player = playerId || state.localPlayer || $("#local-player").value || null;
-    state.lastAction = () => loadLocal(mode, player);
-    setView("loading");
-    updateLoading(0.1, mode === "all" ? "读取全部本地成绩…" : "读取本地 lazer 分析…");
-    try {
-      const query = new URLSearchParams({ mode: mode === "all" ? "all" : "official" });
-      if (player) query.set("player", String(player));
-      const data = await api(`/api/v1/local?${query.toString()}`);
-      state.data = data;
-      state.localMode = mode === "all" ? "all" : "official";
-      state.localPlayer = String(data.meta?.player?.id ?? player ?? "");
-      render(data);
-      const hash = new URLSearchParams({ mode: state.localMode });
-      if (state.localPlayer) hash.set("player", state.localPlayer);
-      window.history.replaceState(null, "", `#/local?${hash.toString()}`);
-    } catch (error) {
-      if (state.view === "loading") showError(error.message);
-    }
-  }
-
-  function pollLocalJob(jobId, mode, player) {
-    return new Promise((resolve, reject) => {
-      let tries = 0;
-      const tick = async () => {
-        try {
-          const job = await api(`/api/v1/jobs/${jobId}`);
-          updateLoading(job.progress, job.message || STATUS_TEXT[job.status] || job.status);
-          if (job.status === "done") {
-            if (state.view === "loading") {
-              if (!player) {
-                await loadMeta();
-                const first = (state.localPlayers || [])[0];
-                if (!first) {
-                  reject(new Error("没有找到本地 lazer 玩家：请确认已登录过 osu!lazer"));
-                  return;
-                }
-                player = first.id;
-                state.localPlayer = String(first.id);
-              }
-              await loadLocal(mode, player);
-            }
-            resolve();
-            return;
-          }
-          if (job.status === "failed") {
-            if (state.view === "loading") reject(new Error(job.error || "本地重算失败"));
-            else resolve();
-            return;
-          }
-          tries += 1;
-          if (tries > 2400) {
-            reject(new Error("本地重算超时（超过 40 分钟）"));
-            return;
-          }
-          state.poll = setTimeout(tick, 1000);
-        } catch (error) {
-          reject(error);
-        }
-      };
-      tick();
-    }).finally(() => {
-      if (state.poll) {
-        clearTimeout(state.poll);
-        state.poll = null;
-      }
+      const job = response.status === "cached" ? response : await pollJob(task, response.job_id);
+      const resolved = demo ? "demo_player" : job.user_id || user;
+      return api(`/api/v1/players/${encodeURIComponent(resolved)}`);
     });
+  }
+
+  function analyzeLocal(force = false, mode = state.localMode, selected = state.localPlayer) {
+    homeHint();
+    const profile = selected === "scan" ? null
+      : state.localPlayers.find(p => String(p.id) === selected) || state.localPlayers[0];
+    const player = profile?.id;
+    const hash = localHash(mode, player);
+    return runTask({
+      key: "local", subject: profile?.username || "本地成绩", title: "分析本地成绩", hash,
+      settings: true, retry: () => analyzeLocal(force, mode, selected),
+    }, async task => {
+      const params = new URLSearchParams({mode});
+      if (player != null) params.set("player", player);
+      if (!task.pollId) {
+        const plan = await api(`/api/v1/local/plan?${params}`);
+        if (!force && plan.fresh) {
+          task.retry = () => analyzeLocal(true, mode, selected);
+          return api(`/api/v1/local?${params}`);
+        }
+        if (plan.cached) task.cache = () => loadLocal(mode, player);
+        if (plan.problem === "missing_realm") {
+          throw new Error(t("未找到 client.realm。请在桌面设置里选择 lazer 数据目录，或先登录 osu!lazer 并游玩。"));
+        }
+        if (plan.problem === "missing_engine") {
+          throw new Error(t("未找到官方 pp 引擎。请使用完整桌面包，或先构建 osu-pp-bridge。"));
+        }
+        const endpoint = player != null && !plan.rescan
+          ? `/api/v1/local/${encodeURIComponent(player)}/recompute` : "/api/v1/local/import";
+        const response = await api(`${endpoint}?mode=${mode}`, {method: "POST"});
+        task.pollId = response.job_id;
+      }
+      await pollJob(task, task.pollId);
+      await loadMeta();
+      const previous = String(player ?? state.localPlayer);
+      const resolved = state.localPlayers.find(p => String(p.id) === previous)?.id ?? state.localPlayers[0]?.id;
+      if (resolved == null) throw new Error(t("未找到本地玩家，请先在 osu!lazer 登录并游玩。"));
+      params.set("player", resolved);
+      return api(`/api/v1/local?${params}`);
+    });
+  }
+
+  function loadLocal(mode, player = state.localPlayer) {
+    const hash = localHash(mode, player);
+    return runTask({
+      key: hash, title: "读取本地成绩", subject: "本地成绩", hash,
+      settings: true, retry: () => analyzeLocal(true, mode, player == null ? null : String(player)),
+    }, () => api("/api/v1/local?" + hash.split("?")[1]));
+  }
+
+  function refreshCurrent() {
+    if (state.current.kind === "local") analyzeLocal(true);
+    else analyze(state.current.user, true);
+  }
+
+  function route() {
+    if ($("#mod-modal").open) closeModModal();
+    if ($("#setup-modal").open) closeSetupModal();
+    const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
+    const params = new URLSearchParams(query);
+    const pending = [...state.tasks.values()].find(task => task.hash === location.hash);
+    if (pending) return openTask(pending, true);
+    if (state.data && location.hash === state.resultHash) return resumeResults();
+    if (path === "local") {
+      const mode = params.get("mode") === "all" ? "all" : "official";
+      if (state.meta?.local_available) loadLocal(mode, params.get("player"));
+      else {
+        renderHome(true);
+        homeHint("还没有本地结果。请先点击“分析本地成绩”。");
+      }
+    } else if (path === "player" && params.get("user")) {
+      const user = params.get("user");
+      $("#user-input").value = user;
+      analyze(user, false);
+    } else {
+      renderHome(true);
+    }
   }
 
   // --- mod filter -----------------------------------------------------------
@@ -456,11 +576,11 @@
     }
     // Fallback for older cached payloads: derive from the visible Top 200.
     const counts = new Map();
-    for (const play of data.top_plays || []) {
+    for (const play of data.score_index || data.top_plays || []) {
       const text = String(play.mods || "").toUpperCase();
       if (!text || text === "NM") continue;
-      const parts = text.match(/[A-Z]{2,3}/g) || [];
-      const buckets = new Set(parts.map((part) => (part === "NC" ? "DT(NC)" : part)));
+      const parts = ui.parts(text);
+      const buckets = new Set(parts.map(part => ["DT", "NC"].includes(part) ? "DT(NC)" : part));
       for (const bucket of buckets) counts.set(bucket, (counts.get(bucket) || 0) + 1);
     }
     return [...counts.entries()]
@@ -468,65 +588,74 @@
       .map(([id, count]) => ({ id, count }));
   }
 
-  function modIconsHtml(id) {
-    // DT(NC) is a merged bucket: show the icons of both speed mods.
-    const icons = String(id) === "DT(NC)" ? ["DT", "NC"] : [String(id)];
-    return icons
-      .map(
-        (acronym) =>
-          `<img class="mod-icon" src="/static/icons/mods/${encodeURIComponent(acronym)}.png" alt="" loading="lazy" onerror="this.remove()">`
-      )
-      .join("");
-  }
-
   function modRowHtml(option) {
+    const label = esc(option.id);
     return `
       <div class="mod-row" data-mod="${esc(option.id)}">
-        <span class="mod-name"><span class="mod-abbr">${esc(option.id)}</span>${modIconsHtml(option.id)}</span>
+        <span class="mod-name">${modIconsHtml(option.id)}</span>
         <span class="mod-count">${option.count}</span>
-        <label class="mod-pick in" title="只统计包含 ${esc(option.id)} 的成绩">
-          <input type="checkbox" data-kind="in" value="${esc(option.id)}" aria-label="包含 ${esc(option.id)}">
+        <label class="mod-pick in" title="${t`只统计包含 ${label} 的成绩`}">
+          <input type="checkbox" data-kind="in" value="${esc(option.id)}" aria-label="${t`包含 ${label}`}">
           <span>✓</span>
         </label>
-        <label class="mod-pick out" title="只统计不包含 ${esc(option.id)} 的成绩">
-          <input type="checkbox" data-kind="out" value="${esc(option.id)}" aria-label="不包含 ${esc(option.id)}">
+        <label class="mod-pick out" title="${t`只统计不包含 ${label} 的成绩`}">
+          <input type="checkbox" data-kind="out" value="${esc(option.id)}" aria-label="${t`不包含 ${label}`}">
           <span>✗</span>
         </label>
       </div>`;
   }
 
   function openModModal() {
-    if (!state.data) {
-      toast("先分析一个玩家");
-      return;
-    }
+    if (!state.data) return;
     const options = modOptionsFromData(state.data);
-    if (!options.length) {
-      toast("当前数据里没有 mod 可选");
-      return;
-    }
-    const saved = state.modSelection || { include: [], exclude: [] };
-    $("#mod-options").innerHTML = options.map((option) => modRowHtml(option)).join("");
+    const saved = state.modSelection;
+    $("#mod-options").innerHTML = options.length
+      ? options.map(modRowHtml).join("")
+      : `<span class="muted tiny">${t("当前没有可选模组，仍可按平台筛选。")}</span>`;
     for (const input of document.querySelectorAll("#mod-options input")) {
       const list = input.dataset.kind === "in" ? saved.include : saved.exclude;
       if (list.includes(input.value)) {
         input.checked = true;
-        input.closest(".mod-row")?.classList.add("active");
+        input.closest(".mod-row").classList.add("active");
       }
     }
-    $("#mod-hint").textContent =
-      `共 ${options.length} 个模组可选：✓ 表示只统计包含、✗ 表示只统计不包含，` +
-      `两个都不选表示都可以；全部不选 = 全部成绩。`;
-    $("#mod-modal").classList.remove("hidden");
+    const counts = {...state.data.pool_platforms};
+    if (!state.data.pool_platforms) {
+      counts.stable = counts.lazer = 0;
+      for (const play of state.data.score_index || state.data.top_plays || []) {
+        if (play.pp > 0) counts[play.platform || (play.is_lazer ? "lazer" : "stable")]++;
+      }
+    }
+    counts.all = Number(counts.stable || 0) + Number(counts.lazer || 0);
+    for (const option of document.querySelectorAll('[name="platform"]')) {
+      const key = option.value;
+      const name = key === "all" ? t("全部") : t`仅 ${key}`;
+      option.nextElementSibling.textContent = `${name} (${fmtInt(counts[key] || 0)})`;
+      option.disabled = key !== "all" && !counts[key];
+      option.checked = key === (counts[saved.platform] ? saved.platform : "all");
+    }
+    $("#mod-hint").textContent = "";
+    $("#mod-modal").showModal();
+    $('input[name="platform"]:checked').focus();
+  }
+
+  function resetModDraft() {
+    for (const input of document.querySelectorAll("#mod-options input")) input.checked = false;
+    for (const row of document.querySelectorAll("#mod-options .mod-row")) row.classList.remove("active");
+    $('input[name="platform"][value="all"]').checked = true;
+    $("#mod-hint").textContent = "";
+  }
+
+  function setFilterBusy(busy) {
+    $("#mod-fields").disabled = $("#mod-clear").disabled = $("#mod-apply").disabled = busy;
+    $("#mod-apply").textContent = busy ? t("筛选中…") : t("应用筛选");
   }
 
   function closeModModal() {
-    $("#mod-modal").classList.add("hidden");
-    closePlatformModal();
-  }
-
-  function closePlatformModal() {
-    $("#platform-modal").classList.add("hidden");
+    state.modRequest?.abort();
+    state.modRequest = null;
+    setFilterBusy(false);
+    $("#mod-modal").close();
   }
 
   function readModSelection() {
@@ -535,7 +664,7 @@
     for (const input of document.querySelectorAll("#mod-options input:checked")) {
       (input.dataset.kind === "in" ? include : exclude).push(input.value);
     }
-    return { include, exclude };
+    return { include, exclude, platform: $('input[name="platform"]:checked').value };
   }
 
   function modQueryPath({ include, exclude, platform }) {
@@ -558,54 +687,43 @@
     return `/api/v1/players/${encodeURIComponent(current.user)}/mod-filter?${params.toString()}`;
   }
 
-  function openPlatformModal() {
-    state.modSelection = readModSelection();
-    const pool = state.data?.pool_platforms || null;
-    const fallback = { stable: 0, lazer: 0 };
-    for (const play of state.data?.top_plays || []) {
-      const plat = play.platform || (play.is_lazer ? "lazer" : "stable");
-      fallback[plat] = (fallback[plat] || 0) + 1;
-    }
-    const stable = Number(pool?.stable ?? fallback.stable ?? 0);
-    const lazer = Number(pool?.lazer ?? fallback.lazer ?? 0);
-    const total = stable + lazer;
-    const config = [
-      ["stable", "仅 stable", stable],
-      ["lazer", "仅 lazer", lazer],
-      ["all", "全部", total],
-    ];
-    for (const [key, label, n] of config) {
-      const btn = $(`#platform-modal [data-platform="${key}"]`);
-      btn.textContent = `${label}（${fmtInt(n)}）`;
-      btn.disabled = n <= 0;
-    }
-    $("#platform-modal").classList.remove("hidden");
-  }
-
-  async function applyModFilter(platform) {
-    const selection = state.modSelection || readModSelection();
-    const button = $(`#platform-modal [data-platform="${platform}"]`);
-    if (button) button.disabled = true;
+  async function applyModFilter(event) {
+    event.preventDefault();
+    if (state.modRequest) return;
+    const request = new AbortController();
+    state.modRequest = request;
+    const selection = readModSelection();
+    const source = state.data;
+    setFilterBusy(true);
+    $("#mod-hint").textContent = "";
     try {
-      const result = await api(modQueryPath({ ...selection, platform }));
-      state.modSelection = selection;
+      const result = await api(modQueryPath(selection), {
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(45000)]),
+      });
+      if (state.modRequest !== request || state.data !== source) return;
       renderModResult(result);
-      closePlatformModal();
+      state.modSelection = selection;
+      $("#mod-filter-btn").textContent = t("编辑筛选");
       closeModModal();
-      const card = $("#mod-result-card");
-      if (card && !card.classList.contains("hidden")) {
-        card.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      jump("mod-result-card");
     } catch (error) {
-      toast(error.message);
+      if (request.signal.aborted) return;
+      $("#mod-hint").textContent = t`筛选失败，请重试。${error.message}`;
     } finally {
-      if (button) button.disabled = false;
+      if (state.modRequest === request) {
+        state.modRequest = null;
+        setFilterBusy(false);
+      }
     }
   }
 
   function clearModResult() {
-    state.modSelection = { include: [], exclude: [] };
+    state.modResult = null;
+    state.modSelection = { include: [], exclude: [], platform: "all" };
+    $("#mod-filter-btn").textContent = t("筛选成绩");
     $("#mod-result-card").classList.add("hidden");
+    $('[data-target="mod-result-card"]').classList.add("hidden");
+    updatePicker();
     $("#mod-result-chips").innerHTML = "";
     $("#mod-result-metrics").innerHTML = "";
     $("#mod-result-table").innerHTML = "";
@@ -613,24 +731,26 @@
   }
 
   function renderModResult(result) {
+    state.modResult = result;
     const card = $("#mod-result-card");
     card.classList.remove("hidden");
+    $('[data-target="mod-result-card"]').classList.remove("hidden");
+    updatePicker();
 
     const pp = result.pp || {};
     const counts = result.counts || {};
     const include = result.include || [];
     const exclude = result.exclude || [];
     const platform = result.platform || "all";
-    const platLabel = platform === "all" ? "全部平台" : platform === "stable" ? "仅 stable" : "仅 lazer";
 
     const chips = [];
-    for (const mod of include) chips.push(`<span class="pill dt">含 ${esc(mod)}${modIconsHtml(mod)}</span>`);
-    for (const mod of exclude) chips.push(`<span class="pill off">不含 ${esc(mod)}${modIconsHtml(mod)}</span>`);
+    for (const mod of include) chips.push(`<span class="pill dt">${t("含")} ${modIconsHtml(mod)}</span>`);
+    for (const mod of exclude) chips.push(`<span class="pill off">${t("不含")} ${modIconsHtml(mod)}</span>`);
     if (platform !== "all") {
       const cls = platform === "stable" ? "plat-stable" : "plat-lazer";
       chips.push(`<span class="pill ${cls}">${esc(platform)}</span>`);
     }
-    if (!chips.length) chips.push('<span class="pill ok">全部成绩</span>');
+    if (!chips.length) chips.push(`<span class="pill ok">${t("全部成绩")}</span>`);
     $("#mod-result-chips").innerHTML = chips.join("");
 
     const item = (label, value, sub) => `
@@ -640,30 +760,17 @@
         <div class="s">${esc(sub || "")}</div>
       </div>`;
 
-    const bonusNote =
-      pp.bonus_source === "derived"
-        ? `bonus ${fmtPp(pp.bonus)}（按官方总分反推）`
-        : `bonus ${fmtPp(pp.bonus)}（N=${fmtInt(counts.unique_maps)}）`;
     $("#mod-result-metrics").innerHTML = [
-      item("筛选后表现分", fmtPp(pp.total), `${fmtPp(pp.weighted)} + ${bonusNote} = ${fmtPp(pp.total)}`),
-      item("加权和（每图最佳）", fmtPp(pp.weighted), `${counts.used ?? 0} 条计入`),
-      item("匹配成绩", fmtInt(counts.matched), `共 ${fmtInt(counts.scores)} 条`),
-      item("唯一谱面", fmtInt(counts.unique_maps), "去重后"),
+      item(t("筛选后表现分"), fmtPp(pp.total), `${fmtPp(pp.weighted)} + ${fmtPp(pp.bonus)} bonus`),
+      item(t("加权和（每图最佳）"), fmtPp(pp.weighted), t`${counts.used ?? 0} 条计入`),
+      item(t("匹配成绩"), fmtInt(counts.matched), t`共 ${fmtInt(counts.scores)} 条`),
+      item(t("唯一谱面"), fmtInt(counts.unique_maps), t("去重后")),
     ].join("");
 
-    const scopeNote =
-      result.scope === "top100-only"
-        ? "（旧缓存只有 Top100；点刷新可采集 best 200）"
-        : result.scope === "extended"
-          ? `（已采集官方 best 200，共 ${fmtInt(result.counts?.scores)} 条；不含最近游玩）`
-          : "";
-    const rules = [];
-    if (include.length) rules.push(`包含 ${include.join(" + ")}`);
-    if (exclude.length) rules.push(`不包含 ${exclude.join(" + ")}`);
-    const target = rules.length ? `同时满足「${rules.join("、")}」` : "全部计分";
-    $("#mod-result-note").textContent =
-      `仅统计${target}的成绩，平台：${platLabel}${scopeNote}；` +
-      `每图最佳成绩参与 0.95^i 加权，bonus 按命中唯一谱面数计算（416.6667 × (1 − 0.995^N)）。`;
+    const scope = state.data.meta?.demo ? t("演示成绩")
+      : result.scope === "all-scored" ? t("本地计分成绩")
+      : result.scope === "extended" ? t("官方最佳成绩") : t("已缓存的最佳成绩");
+    $("#mod-result-note").textContent = t`基于${scope}，每张谱面只取最高 pp。筛选仅影响本表。`;
 
     const rows = result.top_plays || [];
     $("#mod-result-table").innerHTML = rows.length
@@ -684,7 +791,7 @@
               </td>
               <td><span class="pill ${platClass}">${esc(plat)}</span></td>
               <td class="num">${play.sr != null ? Number(play.sr).toFixed(2) : "—"}★</td>
-              <td><span class="pill ${play.mods === "NM" ? "nm" : ""}">${esc(play.mods || "NM")}</span></td>
+              <td>${modIconsHtml(play.mods)}</td>
               <td class="num ${accClass}">${play.acc != null ? Number(play.acc).toFixed(2) + "%" : "—"}</td>
               <td class="num pp-cell">${fmtPp(play.pp)}</td>
               <td class="num">${Math.round((play.weight || 0) * 100)}%</td>
@@ -692,52 +799,14 @@
             </tr>`;
           })
           .join("")
-      : '<tr><td colspan="9" class="muted">没有符合筛选条件的成绩</td></tr>';
+      : `<tr><td colspan="9" class="muted">${t("没有符合筛选条件的成绩")}</td></tr>`;
   }
 
-  function setRefreshBusy(busy) {
-    const button = $("#player-refresh");
-    if (!button) return;
-    button.disabled = busy;
-    button.classList.toggle("spinning", busy);
-  }
-
-  async function refreshCurrent() {
-    const current = state.current;
-    if (!current) {
-      toast("先分析一个玩家");
-      return;
+  function render(data, relabel = false) {
+    if (!relabel) {
+      setView("dashboard");
+      clearModResult();
     }
-    setRefreshBusy(true);
-    try {
-      if (current.kind === "local") {
-        if (!current.player) {
-          toast("缺少本地玩家 id");
-          return;
-        }
-        setView("loading");
-        updateLoading(0.05, "提交本地重算任务…");
-        const response = await api(`/api/v1/local/${current.player}/recompute`, {
-          method: "POST",
-        });
-        await pollLocalJob(response.job_id, current.mode, current.player);
-        toast("本地成绩已重新计算");
-        return;
-      }
-
-      setView("loading");
-      await analyze(current.user, current.kind === "demo", true);
-      toast("已重新计算");
-    } catch (error) {
-      showError(error.message);
-    } finally {
-      setRefreshBusy(false);
-    }
-  }
-
-  function render(data) {
-    setView("dashboard");
-    clearModResult();
     const isLocal = Boolean(data.meta?.local || data.meta?.source === "local-lazer");
     state.current = {
       kind: data.meta?.demo
@@ -749,15 +818,13 @@
       mode: data.meta?.mode === "all" ? "all" : "official",
       player: String(data.meta?.player?.id ?? state.localPlayer ?? ""),
     };
-    renderPlayer(data);
-    renderMetrics(data);
-    renderSkills3(prepareSkills3(data.skills3 || null, data));
+    const breakdown = prepareSkills3(data.skills3 || null, data);
+    if (relabel) profile.relabel(breakdown);
+    else profile.render(data, state.current, breakdown);
+    renderSkills3(breakdown);
     renderMods(data.mods || [], data.mods_breakdown || []);
     renderTags(data);
-    // Monthly Top200 pp is a local-only chart (API mode no longer shows it).
-    $("#monthly-card").classList.toggle("hidden", !isLocal);
-    if (isLocal) renderMonthlyPp(data.monthly_pp || []);
-    renderTrend(data, isLocal);
+    updatePicker();
     // API mode only displays the Top 200 panels; local keeps both all + Top 200.
     $("#sr-all-panel").classList.toggle("hidden", !isLocal);
     $("#pp-all-panel").classList.toggle("hidden", !isLocal);
@@ -775,10 +842,10 @@
       $("#pp-top100-chart"),
       "pp"
     );
-    renderTopPlays(data.top_plays || [], isLocal);
+    renderTopPlays(data.top_plays || []);
     renderWarnings(data.warnings || []);
 
-    $("#demo-banner").classList.toggle("hidden", !data.meta?.demo);
+    $("#player-refresh").classList.toggle("hidden", Boolean(data.meta?.demo));
     $("#local-banner").classList.toggle("hidden", !isLocal);
     $("#local-mode").classList.toggle("hidden", !isLocal);
     if (isLocal) {
@@ -799,106 +866,25 @@
       );
       const notCounted = Math.max(0, totalScores - scoredCount);
       $("#local-banner-text").textContent =
-        `lazer ${fmtInt(lazerN)} + stable ${fmtInt(stableN)} · 计分 ${fmtInt(scoredCount)} · ${fmtInt(notCounted)} 不计 · ` +
-        `${mode === "all" ? "包含全部成绩" : "仅官方计分"} · ${data.meta.engine_version ?? ""}`;
+        t`lazer ${fmtInt(lazerN)} + stable ${fmtInt(stableN)} · 计分 ${fmtInt(scoredCount)} · ${fmtInt(notCounted)} 不计`;
       for (const button of document.querySelectorAll("#local-mode button")) {
         button.classList.toggle("active", button.dataset.mode === mode);
+        button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
       }
     }
 
-    if (isLocal || data.meta?.demo) {
+    if (!relabel) {
       $("#reconcile-panel").classList.add("hidden");
       state.reconcile = null;
-    } else {
-      loadReconcile(data);
+      if (!isLocal && !data.meta?.demo) loadReconcile(data);
+    } else if (state.reconcile) {
+      renderReconcile(state.reconcile);
     }
     const m = data.meta || {};
     $("#footnote").textContent =
-      `生成于 ${m.generated_at || "—"} · 算法 epoch ${m.algorithm_epoch || "—"} · ` +
-      `引擎 ${m.engine_version || "—"} · 有效成绩 ${m.score_count ?? "—"} 条 · ` +
-      `属性覆盖 ${Math.round((m.attribute_coverage || 0) * 100)}%`;
-  }
-
-  function renderPlayer(data) {
-    const user = data.user || {};
-    const avatar = $("#player-avatar");
-    if (user.avatar_url) {
-      avatar.innerHTML = `<img src="${esc(user.avatar_url)}" alt="">`;
-    } else {
-      avatar.textContent = String(user.username || "?").slice(0, 2).toUpperCase();
-    }
-    $("#player-name").textContent = user.username || "—";
-
-    const rank = data.meta?.local
-      ? "本地成绩"
-      : user.global_rank
-        ? `全球 #${fmtInt(user.global_rank)}`
-        : "";
-    const country = user.country_code && !data.meta?.local ? ` · ${user.country_code}` : "";
-    $("#player-sub").textContent = `${rank}${country} · ${fmtInt(user.play_count)} plays`;
-
-    const career = data.career || {};
-    // Local mode never has an account-wide pp, so show the estimated total
-    // (Top100 weighted sum + bonus pp) to stay comparable with the API number.
-    const headlinePp = data.meta?.local
-      ? career.pp_total_estimate ?? career.pp_recomputed ?? user.pp
-      : user.pp;
-    $("#player-pp").textContent = fmtPp(headlinePp);
-
-    const delta = career.pp_delta_pct;
-    const recon = $("#recon");
-    if (data.meta?.local) {
-      recon.textContent = "本地重算";
-      recon.className = "recon";
-    } else if (delta == null) {
-      recon.textContent = "无法对账";
-      recon.className = "recon";
-    } else if (Math.abs(delta) < 1.0) {
-      recon.textContent = "官方 pp 已对齐";
-      recon.className = "recon ok";
-    } else {
-      recon.textContent = `对账偏差 Δ${delta.toFixed(2)}%`;
-      recon.className = "recon warn";
-    }
-  }
-
-  function renderMetrics(data) {
-    const c = data.career || {};
-    const items = [
-      ["全球排名", c.global_rank ? `#${fmtInt(c.global_rank)}` : "—",
-        c.country_rank ? `国家 #${fmtInt(c.country_rank)}` : ""],
-      ["准确率",
-        c.accuracy != null ? `${Number(c.accuracy).toFixed(2)}%` : "—",
-        data.meta?.local
-          ? "每图最佳成绩按 0.95^i 加权平均（与官方总准确率同口径）"
-          : "资料页 hit_accuracy（官方口径）"],
-      ["游玩次数", fmtInt(c.play_count_total ?? c.play_count),
-        `计分成绩 ${fmtInt(c.scored_count ?? c.score_count)} 条`],
-      ["最高单曲 pp", fmtPp(c.top_play_pp), `Top20 平均 ${c.avg_top_sr ?? "—"}★`],
-      ["表现分", fmtPp(c.pp_total_estimate), ""],
-      ["最高 SR", c.max_sr ? `${c.max_sr}★` : "—", `有效成绩 ${fmtInt(c.score_count)} 条`],
-    ];
-    if (c.global_rank == null) {
-      items.shift();
-    }
-    // 表现分 = 每图最佳加权和 + bonus（官方公式）；API 的 bonus 由官方总分反推。
-    const bonusNote =
-      c.bonus_source === "derived"
-        ? `bonus ${fmtPp(c.bonus_pp)}（N≈${fmtInt(c.bonus_n)}，按官方总分反推）`
-        : `bonus ${fmtPp(c.bonus_pp)}（N=${fmtInt(c.bonus_n)}）`;
-    const ppBreakdown = `${fmtPp(c.pp_recomputed)} + ${bonusNote} = ${fmtPp(c.pp_total_estimate)}`;
-    const ppIndex = c.global_rank == null ? 3 : 4;
-    items[ppIndex] = ["表现分", fmtPp(c.pp_total_estimate), ppBreakdown];
-    $("#metrics").innerHTML = items
-      .map(
-        ([k, v, s]) => `
-        <div class="metric">
-          <div class="k">${esc(k)}</div>
-          <div class="v">${esc(v)}</div>
-          <div class="s">${esc(s)}</div>
-        </div>`
-      )
-      .join("");
+      t`生成于 ${m.generated_at || "—"} · 算法 epoch ${m.algorithm_epoch || "—"} · ` +
+      t`引擎 ${m.engine_version || "—"} · 有效成绩 ${m.score_count ?? "—"} 条 · ` +
+      t`属性覆盖 ${Math.round((m.attribute_coverage || 0) * 100)}%`;
   }
 
   function computeSkills3FromReport(rows) {
@@ -976,9 +962,9 @@
     const legend = $("#skill3-legend");
     const note = $("#skill3-note");
     if (!skills?.shares) {
-      box.innerHTML = '<div class="muted">暂无官方 pp 分量</div>';
+      box.innerHTML = `<div class="muted">${t("暂无官方 pp 分量")}</div>`;
       legend.innerHTML = "";
-      note.textContent = "需要官方引擎的 pp_aim / pp_speed / pp_reading 才能生成三元图。";
+      note.textContent = t("需要官方引擎的 pp_aim / pp_speed / pp_reading 才能生成三元图。");
       return;
     }
 
@@ -997,9 +983,7 @@
       shares.aim * vertices.aim[0] + shares.speed * vertices.speed[0] + shares.reading * vertices.reading[0],
       shares.aim * vertices.aim[1] + shares.speed * vertices.speed[1] + shares.reading * vertices.reading[1],
     ];
-    const dx = point[0] - center[0];
-    const dy = point[1] - center[1];
-    const dominant = skills.dominant || "aim";
+    const names = {aim:t("瞄准"), speed:t("速度"), reading:t("读图")};
     const pct = (value) => `${Math.round(value * 100)}%`;
 
     const grid = [];
@@ -1012,69 +996,41 @@
       const s = scale(vertices.speed, center);
       const r = scale(vertices.reading, center);
       grid.push(
-        `<polygon points="${a.join(",")} ${s.join(",")} ${r.join(",")}" fill="none" stroke="#2a2e3d" stroke-width="1"/>`
+        `<polygon points="${a.join(",")} ${s.join(",")} ${r.join(",")}" fill="none" stroke="var(--line)" stroke-width="1"/>`
       );
     }
 
     const label = (text, x, y, pctValue, anchor = "middle") => `
       <text x="${x}" y="${y}" text-anchor="${anchor}" class="vertex">${text}</text>
-      <text x="${x}" y="${y + 15}" text-anchor="${anchor}" class="vertex-pct">${pct(pctValue)}</text>`;
+      <text x="${x}" y="${y + 15}" text-anchor="${anchor}" class="vertex-pct" fill="var(--${text.toLowerCase()})">${pct(pctValue)}</text>`;
 
     box.innerHTML = `
-      <svg viewBox="0 0 360 290" role="img" aria-label="Aim Speed Reading 三元技能图">
+      <svg viewBox="0 0 360 290" role="img" aria-label="${t("Aim Speed Reading 三元技能图")}">
         <polygon points="${vertices.aim.join(",")} ${vertices.speed.join(",")} ${vertices.reading.join(",")}"
-          fill="rgba(255,102,170,0.055)" stroke="#4a2d40" stroke-width="1.5"/>
+          fill="rgba(255,102,170,0.055)" stroke="var(--aim)" stroke-opacity=".65" stroke-width="1.5"/>
         ${grid.join("")}
         <line x1="${center[0]}" y1="${center[1]}" x2="${point[0]}" y2="${point[1]}"
           stroke="var(--blue)" stroke-width="2" stroke-dasharray="4 3"/>
         <circle cx="${center[0]}" cy="${center[1]}" r="4" fill="#0e1017" stroke="var(--muted)" stroke-width="1.5"/>
         <circle cx="${point[0]}" cy="${point[1]}" r="7" fill="var(--pink)" stroke="#fff" stroke-width="1.5"/>
-        <text x="${point[0] + 10}" y="${point[1] - 8}" class="offset-label">+${dominant.toUpperCase()}</text>
         <text x="${center[0]}" y="${center[1] + 22}" text-anchor="middle" class="center-label">CENTER</text>
         ${label("AIM", vertices.aim[0], vertices.aim[1] - 12, shares.aim)}
         ${label("SPEED", vertices.speed[0] + 3, vertices.speed[1] + 18, shares.speed, "start")}
         ${label("READING", vertices.reading[0] - 3, vertices.reading[1] + 18, shares.reading, "end")}
       </svg>`;
 
-    const extraLegend = [
-      ["ACC PP", skills.accuracy_pp],
-      ["BONUS", skills.bonus_pp],
-    ]
-      .map(
-        ([labelText, value]) => `<div class="item">
-          <div class="k"><span class="axis">${labelText}</span>${
-            value != null ? `<span class="pp">· ${Math.round(Number(value))} pp</span>` : ""
-          }</div>
-          <div class="v"></div>
-        </div>`
-      )
-      .join("");
-    legend.innerHTML = [
-      ...["aim", "speed", "reading"].map((axis) => {
-        const labelText = axis.toUpperCase();
-        const ppValue = skills.pp?.[axis] != null ? `${Math.round(skills.pp[axis])} pp` : "";
-        return `<div class="item">
-          <div class="k"><span class="axis">${labelText}</span>${ppValue ? `<span class="pp">· ${ppValue}</span>` : ""}</div>
-          <div class="v">${pct(shares[axis])}</div>
-        </div>`;
-      }),
-      extraLegend,
-    ].join("");
-
-    const deltaText = ["aim", "speed", "reading"]
-      .map((axis) => {
-        const delta = Math.round((shares[axis] - 1 / 3) * 100);
-        return `${axis.toUpperCase()} ${delta >= 0 ? "+" : ""}${delta}`;
-      })
-      .join(" / ");
-    note.textContent =
-      `Top200 ${skills.sample ?? "—"} 条 · 0.95^i 加权 · 相对中心 ${deltaText}（百分点） · ` +
-      `偏向 ${dominant.toUpperCase()}` +
-      " · AIM / SPEED / READING 为纯三轴分量；ACC PP 与 BONUS 单列，不计入三元图" +
-      " · 官方总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus，单项相加不等于总 pp" +
-      (skills.proxy ? " · 演示数据用难度代理" : "");
+    const items = Object.entries(names).map(([axis, name]) => {
+      const weight = skills.pp?.[axis];
+      const value = weight == null ? "—" : fmtPp(weight) + " pp";
+      return `<div class="item ${axis}"><span>${name}</span>
+        <strong>${(shares[axis]*100).toFixed(2)}%</strong><span>${value}</span></div>`;
+    });
+    items.push(`<div class="item extras"><span>${t("准确率分量")}</span>
+      <strong>${fmtPp(skills.accuracy_pp)} pp</strong></div>`);
+    legend.innerHTML = items.join("");
+    note.textContent = t`按 ${skills.sample ?? "—"} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。` +
+      (skills.proxy ? t("演示使用合成成绩。") : "");
   }
-
 
   function renderTags(data) {
     const tags = data.tag_frequencies || [];
@@ -1095,161 +1051,8 @@
       const share = Number.isFinite(count) && base > 0 ? count / base : Number(item.share) || 0;
       return { tag: item.tag, share };
     });
-    const max = Math.max(...rows.map((item) => item.share) || 0, 0.001);
-    container.innerHTML = rows
-      .map((item) => {
-        const width = Math.max(2, (item.share / max) * 100);
-        return `
-        <div class="tag-row">
-          <span class="tag-name" title="${esc(item.tag)}">${esc(item.tag)}</span>
-          <span class="tag-track"><span class="tag-fill" style="width:${width.toFixed(1)}%"></span></span>
-          <span class="tag-value">${Math.round(item.share * 100)}%</span>
-        </div>`;
-      })
-      .join("");
-
-    $("#tag-note").textContent =
-      `Top200 ${total} 张图 · 含 related_tags ${tagged} 张；` +
-      `占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。`;
-  }
-
-  function renderMonthlyPp(series) {
-    const container = $("#monthly-chart");
-    if (!series.length) {
-      container.innerHTML = '<p class="muted tiny">暂无可用成绩日期</p>';
-      return;
-    }
-
-    const width = 900;
-    const height = 250;
-    const padL = 52;
-    const padR = 18;
-    const padT = 16;
-    const padB = 30;
-    const plotW = width - padL - padR;
-    const plotH = height - padT - padB;
-
-    const monthlyTotal = (item) => {
-      const base = Number(item.pp) || 0;
-      if (item.bonus_pp != null) return base;
-      // Old cached series stored only the weighted sum; add the official bonus.
-      const maps = Math.min(1000, Number(item.scores) || 0);
-      return base + 416.6667 * (1 - 0.995 ** maps);
-    };
-    const values = series.map(monthlyTotal);
-    const rawMin = Math.min(...values);
-    const rawMax = Math.max(...values);
-    const span = rawMax - rawMin || 1;
-    const yMin = Math.max(0, rawMin - span * 0.15);
-    const yMax = rawMax + span * 0.15;
-
-    const xAt = (index) =>
-      series.length === 1
-        ? padL + plotW / 2
-        : padL + (index / (series.length - 1)) * plotW;
-    const yAt = (value) => padT + (1 - (value - yMin) / (yMax - yMin)) * plotH;
-
-    const points = values.map((value, index) => [xAt(index), yAt(value)]);
-    const line = points
-      .map((point, index) => `${index ? "L" : "M"}${point[0].toFixed(1)},${point[1].toFixed(1)}`)
-      .join(" ");
-    const area = `${line} L${points[points.length - 1][0].toFixed(1)},${padT + plotH} L${points[0][0].toFixed(1)},${padT + plotH} Z`;
-
-    const yTicks = 4;
-    const yGrid = Array.from({ length: yTicks + 1 }, (_, index) => {
-      const value = yMin + ((yMax - yMin) / yTicks) * index;
-      const y = yAt(value);
-      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="#242836" stroke-width="1"/>
-        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#6f7689" font-size="9">${Math.round(value)}</text>`;
-    }).join("");
-
-    const labelEvery = Math.max(1, Math.ceil(series.length / 8));
-    const xLabels = series
-      .map((item, index) => {
-        if (index % labelEvery !== 0 && index !== series.length - 1) return "";
-        return `<text x="${xAt(index).toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#6f7689" font-size="9">${esc(item.month)}</text>`;
-      })
-      .join("");
-
-    const dots = points
-      .map(
-        (point, index) =>
-          `<circle cx="${point[0].toFixed(1)}" cy="${point[1].toFixed(1)}" r="2.6" fill="#66ccff">
-             <title>${esc(series[index].month)}: ${values[index].toFixed(1)} pp（${series[index].scores ?? 0} 张图）</title>
-           </circle>`
-      )
-      .join("");
-
-    container.innerHTML = `
-      <div class="chart-tip hidden"></div>
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="月度 Top200 pp">
-        ${yGrid}${xLabels}
-        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#343849" stroke-width="1"/>
-        <path d="${area}" fill="rgba(102,204,255,0.12)"/>
-        <path d="${line}" fill="none" stroke="#66ccff" stroke-width="2"/>
-        ${dots}
-        <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}"
-          stroke="#ff66aa" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
-        <circle class="hover-dot" cx="0" cy="0" r="4" fill="#ff66aa" stroke="#fff"
-          stroke-width="1.5" visibility="hidden"/>
-      </svg>`;
-
-    const svg = container.querySelector("svg");
-    const tip = container.querySelector(".chart-tip");
-    const hoverLine = container.querySelector(".hover-line");
-    const hoverDot = container.querySelector(".hover-dot");
-
-    const nearestIndex = (cursorX) => {
-      let best = 0;
-      let bestDistance = Infinity;
-      points.forEach((point, index) => {
-        const distance = Math.abs(point[0] - cursorX);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = index;
-        }
-      });
-      return best;
-    };
-
-    container.onmousemove = (event) => {
-      const rect = svg.getBoundingClientRect();
-      const cursorX = ((event.clientX - rect.left) / rect.width) * width;
-      const index = nearestIndex(cursorX);
-      const [px, py] = points[index];
-
-      hoverLine.setAttribute("x1", px);
-      hoverLine.setAttribute("x2", px);
-      hoverLine.setAttribute("visibility", "visible");
-      hoverDot.setAttribute("cx", px);
-      hoverDot.setAttribute("cy", py);
-      hoverDot.setAttribute("visibility", "visible");
-
-      const item = series[index];
-      const maps = Math.min(1000, Number(item.scores) || 0);
-      const bonus =
-        item.bonus_pp != null
-          ? Number(item.bonus_pp)
-          : 416.6667 * (1 - 0.995 ** maps);
-      const weighted =
-        item.weighted_pp != null
-          ? Number(item.weighted_pp)
-          : Number(item.pp) || 0;
-      tip.textContent =
-        `${item.month} · ${values[index].toFixed(1)} pp` +
-        `（加权 ${weighted.toFixed(1)} + bonus ${bonus.toFixed(1)}，${item.scores ?? 0} 张图）`;
-      tip.classList.remove("hidden");
-      const localX = event.clientX - rect.left;
-      const localY = event.clientY - rect.top;
-      const tipWidth = tip.offsetWidth || 90;
-      tip.style.left = `${Math.min(Math.max(4, localX + 12), rect.width - tipWidth - 4)}px`;
-      tip.style.top = `${Math.max(4, localY - 28)}px`;
-    };
-    container.onmouseleave = () => {
-      tip.classList.add("hidden");
-      hoverLine.setAttribute("visibility", "hidden");
-      hoverDot.setAttribute("visibility", "hidden");
-    };
+    container.innerHTML = ui.tagBars(rows);
+    $("#tag-note").textContent = t`共 ${total} 张谱面，${tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。`;
   }
 
   function rankHistoryPairs(data) {
@@ -1269,21 +1072,10 @@
       .sort((a, b) => a[0].localeCompare(b[0]));
   }
 
-  function renderTrend(data, isLocal = false) {
-    const pairs = rankHistoryPairs(data);
-    const card = $("#trend-card");
-    if (isLocal || pairs.length < 2) {
-      card.classList.add("hidden");
-      return;
-    }
-    card.classList.remove("hidden");
-    renderRankChart(pairs.map((pair) => pair[1]), $("#trend-chart"), pairs.map((pair) => pair[0]));
-  }
-
   function renderDistribution(values, container, unit = "") {
     const numbers = values.map(Number).filter((v) => Number.isFinite(v));
     if (!numbers.length) {
-      container.innerHTML = '<p class="muted tiny">无数据</p>';
+      container.innerHTML = `<p class="muted tiny">${t("无数据")}</p>`;
       return;
     }
 
@@ -1366,7 +1158,7 @@
       <line x1="${medianX.toFixed(1)}" y1="${padT}" x2="${medianX.toFixed(1)}" y2="${padT + plotH}"
         stroke="#ffb86b" stroke-width="1.5" stroke-dasharray="4 3"/>
       <text x="${medianLabelX.toFixed(1)}" y="${padT + plotH - 5}" text-anchor="${medianAnchor}"
-        fill="#ffb86b" font-size="11" font-weight="700" ${halo}>中位数 ${median.toFixed(1)}${unit}</text>`;
+        fill="#ffb86b" font-size="11" font-weight="700" ${halo}>${t("中位数")} ${median.toFixed(1)}${unit}</text>`;
 
     const peakPct = Math.max(...percentages);
     const peakIndex = percentages.indexOf(peakPct);
@@ -1380,11 +1172,11 @@
         fill="#ff66aa" stroke="#fff" stroke-width="1.4"/>
       <text x="${peakLabelX.toFixed(1)}" y="${peakLabelY.toFixed(1)}" text-anchor="middle"
         fill="#ff66aa" font-size="11" font-weight="700" ${halo}
-      >峰值 ${peakValue.toFixed(1)}${unit} · ${peakPct.toFixed(1)}%</text>`;
+      >${t("峰值")} ${peakValue.toFixed(1)}${unit} · ${peakPct.toFixed(1)}%</text>`;
 
     container.innerHTML = `
       <div class="chart-tip hidden"></div>
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${unit} 分布曲线">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${t`${unit} 分布曲线`}">
         ${yGrid}${xGrid}
         <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#343849" stroke-width="1"/>
         <path d="${areaPath}" fill="rgba(102,204,255,0.13)"/>
@@ -1438,7 +1230,7 @@
 
   function renderBars(container, items, labelKey, valueKey) {
     if (!items.length) {
-      container.innerHTML = '<p class="muted tiny">无数据</p>';
+      container.innerHTML = `<p class="muted tiny">${t("无数据")}</p>`;
       return;
     }
     const max = Math.max(...items.map((item) => Number(item[valueKey]) || 0), 0.001);
@@ -1446,7 +1238,7 @@
       .map(
         (item) => `
         <div class="bar-row">
-          <span class="bar-label">${esc(item[labelKey])}</span>
+          <span class="bar-label">${modIconsHtml(item[labelKey])}</span>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, ((Number(item[valueKey]) || 0) / max) * 100)}%"></div></div>
           <span class="bar-value">${Math.round((Number(item[valueKey]) || 0) * 100)}%</span>
         </div>`
@@ -1475,53 +1267,6 @@
     renderBars($("#mods-breakdown"), singleRows, "mod", "share");
   }
 
-  function renderRankChart(history, container, dates = []) {
-    const parsed = history.map((value, index) => ({
-      value: Number(value),
-      date: dates[index] || String(index + 1),
-    }));
-    const points = parsed.filter((point) => Number.isFinite(point.value) && point.value > 0);
-    const values = points.map((point) => point.value);
-    const labels = points.map((point) => point.date);
-    if (values.length < 2) {
-      container.innerHTML = '<p class="muted tiny">无排名历史</p>';
-      return;
-    }
-    const w = 560;
-    const h = 170;
-    const padX = 10;
-    const padY = 16;
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const span = max - min || 1;
-    const x = (i) => padX + (i / (values.length - 1)) * (w - padX * 2);
-    const y = (v) => padY + ((v - min) / span) * (h - padY * 2);
-
-    const line = values
-      .map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`)
-      .join(" ");
-    const area = `${line} L${x(values.length - 1).toFixed(1)},${h - padY} L${x(0).toFixed(1)},${h - padY} Z`;
-
-    container.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" role="img" aria-label="排名走势">
-        <defs>
-          <linearGradient id="rankFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="rgba(255,102,170,0.30)"/>
-            <stop offset="100%" stop-color="rgba(255,102,170,0)"/>
-          </linearGradient>
-        </defs>
-        <path d="${area}" fill="url(#rankFill)"/>
-        <path d="${line}" fill="none" stroke="#ff66aa" stroke-width="2"/>
-        <text x="${padX}" y="11" fill="#99a1b7" font-size="9">#${fmtInt(min)} (best)</text>
-        <text x="${w - padX}" y="11" fill="#6f7689" font-size="9" text-anchor="end">最近</text>
-        ${Array.from({ length: Math.min(4, labels.length) }, (_, tick) => {
-          const index = Math.round((tick * (labels.length - 1)) / Math.max(1, Math.min(4, labels.length) - 1));
-          const anchor = tick === 0 ? "start" : tick === Math.min(4, labels.length) - 1 ? "end" : "middle";
-          return `<text x="${x(index).toFixed(1)}" y="${h - 2}" fill="#6f7689" font-size="9" text-anchor="${anchor}">${esc(labels[index])}</text>`;
-        }).join("")}
-      </svg>`;
-  }
-
   function renderPpDiff(plays) {
     const note = $("#pp-diff-note");
     const diffs = plays
@@ -1530,7 +1275,7 @@
       .filter((value) => Number.isFinite(value));
     const max = diffs.length ? Math.max(...diffs) : 0;
     if (max > 0.1) {
-      note.textContent = `重算 pp 与官方 pp 存在明显差异：最大 |Δ| ${max.toFixed(2)} pp（${diffs.length} 条有官方值）；表格仍按总 pp 排序。`;
+      note.textContent = t`重算 pp 与官方 pp 存在明显差异：最大 |Δ| ${max.toFixed(2)} pp（${diffs.length} 条有官方值）。`;
       note.classList.remove("hidden");
     } else {
       note.textContent = "";
@@ -1538,49 +1283,70 @@
     }
   }
 
-  function renderTopPlays(plays, isLocal = false) {
+  // Filtering is a visibility change. Keep links, focus and the sorted rows intact.
+  function filterMaps() {
+    const terms = $("#map-search").value.toLowerCase().trim().split(/\s+/);
+    const rows = $("#top-table").rows;
+    let count = 0;
+    for (const row of rows) {
+      const match = terms.every(term => row.dataset.search.includes(term));
+      row.classList.toggle("hidden", !match);
+      if (match) count++;
+    }
+    $("#map-count").textContent = `${count} / ${rows.length}`;
+    $("#map-empty").classList.toggle("hidden", count !== 0);
+    $("#top-plays .table-wrap").scrollTop = 0;
+  }
+
+  // On phones move each existing group of mod icons below the map title.
+  // This keeps hover, tap and keyboard support without duplicating images.
+  const phoneScores = matchMedia("(max-width: 430px)");
+  function placeScoreMods() {
+    const embedded = phoneScores.matches && $("#top-plays").classList.contains("compact");
+    for (const row of $("#top-table").rows) {
+      const facts = row.cells[1].querySelector(".score-facts");
+      const column = row.cells[4];
+      const group = (embedded ? column : facts).querySelector(".mod-icons");
+      if (group) (embedded ? facts : column).prepend(group);
+    }
+  }
+  phoneScores.addEventListener("change", placeScoreMods);
+
+  function renderTopPlays(plays) {
     const tbody = $("#top-table");
     for (const header of document.querySelectorAll("th[data-sort]")) {
       if (header.dataset.sort === state.sortKey) {
         header.dataset.dir = state.sortDir > 0 ? "asc" : "desc";
+        header.setAttribute("aria-sort", state.sortDir > 0 ? "ascending" : "descending");
       } else {
         delete header.dataset.dir;
+        header.removeAttribute("aria-sort");
       }
     }
-    if (!plays.length) {
-      tbody.innerHTML = '<tr><td colspan="15" class="muted">无数据</td></tr>';
-      renderPpDiff([]);
-      return;
-    }
-
-    const valueOf = (p) => {
-      switch (state.sortKey) {
-        case "sr":
-          return Number(p.sr) || 0;
-        case "acc":
-          return Number(p.acc) || 0;
-        case "miss":
-          return Number(p.miss) || 0;
-        case "date":
-          return Date.parse(p.ended_at || "") || 0;
-        case "pp":
-        default:
-          return Number(p.pp) || 0;
-      }
+    const ranked = plays.map((play, i) => play.position ? play : {...play, position: i + 1});
+    const valueOf = play => {
+      if (state.sortKey === "date") return Date.parse(play.ended_at || "");
+      const value = state.sortKey === "pp" ? play.pp ?? play.engine_pp : play[state.sortKey];
+      return value == null ? NaN : Number(value);
     };
-    const sorted = [...plays].sort((a, b) => (valueOf(a) - valueOf(b)) * state.sortDir);
+    const sorted = ranked.sort((a, b) => {
+      const x = valueOf(a), y = valueOf(b);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return Number(Number.isFinite(y)) - Number(Number.isFinite(x));
+      }
+      return (x - y) * state.sortDir;
+    });
 
     tbody.innerHTML = sorted
       .map((p) => {
         const mods = p.mods || "NM";
-        const modClass = mods === "NM" ? "nm" : mods.includes("DT") || mods.includes("NC") ? "dt" : "";
         const accClass = p.acc >= 99 ? "acc-good" : p.acc >= 97 ? "acc-mid" : "";
-        const combo =
-          p.combo && p.max_combo
-            ? `${fmtInt(p.combo)}<span class="map-sub">/${fmtInt(p.max_combo)}</span>`
-            : "—";
+        const combo = p.combo != null && p.max_combo
+          ? `${fmtInt(p.combo)}<span class="map-sub">/${fmtInt(p.max_combo)}</span>`
+          : fmtInt(p.combo);
         const totalPp = p.pp ?? p.engine_pp;
-        const component = (value) => (value != null ? Math.round(Number(value)) : "—");
+        const stars = ui.starBadge(p.sr);
+        const accuracy = p.acc != null ? Number(p.acc).toFixed(2) + "%" : "—";
         const platform = p.platform || (p.is_lazer ? "lazer" : "stable");
         const platformClass = platform === "stable" ? "plat-stable" : "plat-lazer";
         const mapTitle =
@@ -1588,29 +1354,43 @@
             ? `<a class="map-title" href="https://osu.ppy.sh/b/${p.beatmap_id}" target="_blank" rel="noreferrer">${esc(p.title)}</a>`
             : `<span class="map-title">${esc(p.title)}</span>`;
 
-        return `<tr>
-          <td class="num">${p.position}</td>
+        const search = ui.searchText({...p, platform});
+        return `<tr data-position="${esc(p.position)}" data-id="${esc(p.beatmap_id)}" data-search="${esc(search)}">
+          <td class="num">${esc(p.position)}</td>
           <td>
             ${mapTitle}
             <div class="map-sub">${esc(p.artist)} · [${esc(p.version)}]</div>
+            <div class="score-facts">
+              ${state.sortKey !== "sr" ? stars : ""}
+              ${state.sortKey !== "acc" ? `<span class="${accClass}">${accuracy}</span>` : ""}
+              ${p.miss && state.sortKey !== "miss" ? `<span class="miss-bad">${fmtInt(p.miss)} Miss</span>` : ""}
+            </div>
           </td>
           <td><span class="pill ${platformClass}">${esc(platform)}</span></td>
-          <td class="num">${p.sr != null ? Number(p.sr).toFixed(2) : "—"}★</td>
-          <td><span class="pill ${modClass}">${esc(mods)}</span></td>
-          <td class="num ${accClass}">${p.acc != null ? Number(p.acc).toFixed(2) + "%" : "—"}</td>
-          <td class="num pp-cell">${totalPp != null ? Math.round(totalPp) : "—"}</td>
-          <td class="num">${component(p.pp_aim)}</td>
-          <td class="num">${component(p.pp_speed)}</td>
-          <td class="num">${component(p.pp_reading)}</td>
-          <td class="num">${component(p.pp_accuracy)}</td>
-          <td class="num">${p.pp_fc != null ? Math.round(Number(p.pp_fc)) : "—"}</td>
+          <td class="num">${stars}</td>
+          <td>${modIconsHtml(mods)}</td>
+          <td class="num ${accClass}">${accuracy}</td>
+          <td class="num pp-cell">${fmtPp(totalPp)}</td>
+          <td class="num">${fmtPp(p.pp_aim)}</td>
+          <td class="num">${fmtPp(p.pp_speed)}</td>
+          <td class="num">${fmtPp(p.pp_reading)}</td>
+          <td class="num">${fmtPp(p.pp_accuracy)}</td>
+          <td class="num fc-cell">${fmtPp(p.pp_fc)}</td>
           <td class="num">${combo}</td>
-          <td class="num ${p.miss ? "miss-bad" : ""}">${p.miss ?? 0}</td>
+          <td class="num ${p.miss ? "miss-bad" : ""}">${fmtInt(p.miss)}</td>
           <td class="num">${fmtDate(p.ended_at)}</td>
         </tr>`;
       })
       .join("");
 
+    const sortedColumn = $('th[aria-sort]').cellIndex;
+    sorted.forEach((play, i) => {
+      const cells = tbody.rows[i].cells;
+      cells[sortedColumn].classList.add("sorted-value");
+      ui.updatePpTip(cells[6], play);
+    });
+    if (phoneScores.matches) placeScoreMods();
+    filterMaps();
     renderPpDiff(plays);
   }
 
@@ -1639,13 +1419,17 @@
       }
       state.reconcile = report;
       const skills3 = computeSkills3FromReport(report.rows || []);
-      if (skills3) {
+      if (skills3 && !data.skills3) {
         skills3.bonus_pp = data.career?.bonus_pp ?? 0;
         renderSkills3(skills3);
       }
-      renderTopPlays(data.top_plays || [], false);
+      const table = $("#top-plays .table-wrap");
+      const top = table.scrollTop;
+      renderTopPlays(data.top_plays || []);
+      table.scrollTop = top;
       renderReconcile(report);
     } catch {
+      if (state.data !== data) return;
       $("#reconcile-panel").classList.add("hidden");
       state.reconcile = null;
     }
@@ -1673,14 +1457,14 @@
       </div>`;
 
     $("#reconcile-summary").innerHTML = [
-      item("对账成绩", `${matched}/${count}`, "API 成绩"),
+      item(t("对账成绩"), `${matched}/${count}`, t("API 成绩")),
       item("≤ 0.1 pp", within, "matched"),
-      item("中位 |Δ|", median == null ? "—" : Number(median).toFixed(2), "pp"),
-      item("最大 |Δ|", maximum == null ? "—" : Number(maximum).toFixed(2), "pp"),
+      item(t("中位 |Δ|"), median == null ? "—" : Number(median).toFixed(2), "pp"),
+      item(t("最大 |Δ|"), maximum == null ? "—" : Number(maximum).toFixed(2), "pp"),
     ].join("");
     $("#reconcile-note").textContent =
-      `${report.user?.username || ""} · ${count} 条 API 成绩 · ` +
-      `${report.generated_at || ""} · 引擎 pp 已叠加到 Top Plays`;
+      t`${report.user?.username || ""} · ${count} 条 API 成绩 · ` +
+      t`${report.generated_at || ""} · 引擎 pp 已叠加到 Top Plays`;
     $("#reconcile-panel").classList.remove("hidden");
   }
 
@@ -1691,136 +1475,253 @@
       return;
     }
     box.classList.remove("hidden");
-    $("#warnings-list").innerHTML = warnings.map((w) => `<li>${esc(w)}</li>`).join("");
+    $("#warnings-list").innerHTML = warnings.map((w) => `<li>${esc(t(w))}</li>`).join("");
+  }
+
+  function jump(id) {
+    const target = document.getElementById(id);
+    if (id === "dashboard") window.scrollTo(0, 0);
+    else if (target) target.scrollIntoView({block: "start"});
+    updateSections();
+  }
+
+  function updatePicker() {
+    const links = document.querySelectorAll("#sections [data-target]:not(.hidden)");
+    $("#section-picker").replaceChildren(...[...links].map(link =>
+      new Option(t`跳转 · ${link.textContent}`, link.dataset.target)
+    ));
+  }
+
+  function updateSections() {
+    if (state.view !== "dashboard") return;
+    const links = [...document.querySelectorAll("#sections [data-target]:not(.hidden)")];
+    const cutoff = $(".topbar").getBoundingClientRect().bottom + 28;
+    let active = links[0];
+    for (const link of links) {
+      const section = document.getElementById(link.dataset.target);
+      if (section.getBoundingClientRect().top <= cutoff) active = link;
+    }
+    if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2) active = links.at(-1);
+    for (const link of links) {
+      if (link === active) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+    $("#section-picker").value = active.dataset.target;
+    $("#top-jump").textContent = active.dataset.target === "top-plays" ? t("回概览") : "Top 200";
+    const strip = $(".section-links");
+    if (strip.scrollWidth > strip.clientWidth) {
+      const box = strip.getBoundingClientRect();
+      const current = active.getBoundingClientRect();
+      if (current.left < box.left) strip.scrollLeft -= box.left - current.left;
+      if (current.right > box.right) strip.scrollLeft += current.right - box.right;
+    }
+  }
+
+  function handleKey(event) {
+    if ($("dialog[open]") || event.isComposing || event.defaultPrevented) return;
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      renderHome();
+    } else if (mod && event.key.toLowerCase() === "f" && state.view === "loading" && state.active?.preview) {
+      event.preventDefault();
+      $("#live-search").focus();
+      $("#live-search").select();
+    } else if (mod && event.key.toLowerCase() === "f" && state.view === "dashboard") {
+      event.preventDefault();
+      jump("top-plays");
+      $("#map-search").focus({preventScroll: true});
+      $("#map-search").select();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      if (event.target === $("#live-search") && event.target.value) {
+        event.target.value = "";
+        event.target.dispatchEvent(new Event("input"));
+      } else if (event.target === $("#map-search") && event.target.value) {
+        event.target.value = "";
+        filterMaps();
+      } else if (state.view === "dashboard" && profile.comparingPlayer()) {
+        profile.close();
+      } else if (state.view === "error" && state.data) resumeResults();
+      else if (state.view === "home") homeHint();
+      else renderHome();
+    }
   }
 
   function bind() {
-    $("#brand").addEventListener("click", (event) => {
+    $("#brand").addEventListener("click", event => {
       event.preventDefault();
       renderHome();
     });
-    $("#close-view").addEventListener("click", () => renderHome());
-    window.addEventListener("hashchange", () => route());
-    $("#analyze-btn").addEventListener("click", () => analyze($("#user-input").value, false, true));
-    $("#user-input").addEventListener("keydown", (event) => {
-      if (event.key === "Enter") analyze($("#user-input").value, false, true);
+    for (const id of ["close-view", "background", "error-home"]) {
+      $("#" + id).addEventListener("click", () => renderHome());
+    }
+    window.addEventListener("hashchange", route);
+    window.addEventListener("scroll", updateSections, {passive: true});
+    new ResizeObserver(([entry]) => {
+      document.documentElement.style.setProperty("--header", `${entry.target.offsetHeight}px`);
+      updateSections();
+    }).observe($(".topbar"));
+    for (const link of document.querySelectorAll("#sections [data-target]")) {
+      link.addEventListener("click", () => jump(link.dataset.target));
+    }
+    $("#section-picker").addEventListener("change", event => jump(event.target.value));
+    $("#top-jump").addEventListener("click", () => jump($("#section-picker").value === "top-plays" ? "dashboard" : "top-plays"));
+    for (const toggle of document.querySelectorAll(".column-toggle")) {
+      const card = toggle.closest("article");
+      const expand = expanded => {
+        card.classList.toggle("compact", !expanded);
+        if (card.id === "top-plays" && phoneScores.matches) placeScoreMods();
+        toggle.textContent = expanded ? t("精简列") : t("全部列");
+        toggle.setAttribute("aria-expanded", String(expanded));
+        $(".table-wrap", card).scrollLeft = 0;
+      };
+      if (card.id === "top-plays") {
+        const wrap = $(".table-wrap", card);
+        let manual = false;
+        new ResizeObserver(() => {
+          if (manual || !wrap.clientWidth) return;
+          const width = wrap.clientWidth;
+          card.classList.toggle("keep-fc", width >= 850 && width < 1120);
+          if (toggle.getAttribute("aria-expanded") !== String(width >= 1120)) expand(width >= 1120);
+        }).observe(wrap);
+        toggle.addEventListener("click", () => {
+          manual = true;
+          card.classList.remove("keep-fc");
+          expand(card.classList.contains("compact"));
+        });
+      } else {
+        const breakpoint = matchMedia("(min-width: 850px)");
+        const adapt = () => expand(breakpoint.matches);
+        adapt();
+        breakpoint.addEventListener("change", adapt);
+        toggle.addEventListener("click", () => expand(card.classList.contains("compact")));
+      }
+    }
+    $("#player-search").addEventListener("submit", event => {
+      event.preventDefault();
+      analyze($("#user-input").value);
     });
+    $("#user-input").addEventListener("input", () => homeHint());
+    $("#demo-btn").addEventListener("click", () => analyze("demo_player"));
     $("#local-btn").addEventListener("click", () => analyzeLocal());
-    $("#local-player").addEventListener("change", (event) => {
-      loadLocal(state.localMode || "official", event.target.value);
+    $("#local-player").addEventListener("change", event => {
+      const player = event.target.value;
+      event.target.value = state.localPlayer;
+      if (player === "scan") analyzeLocal(true, state.localMode, player);
+      else loadLocal(state.localMode, player);
     });
     for (const button of document.querySelectorAll("#local-mode button")) {
-      button.addEventListener("click", () => loadLocal(button.dataset.mode));
+      button.addEventListener("click", () => {
+        if (button.dataset.mode !== state.localMode) loadLocal(button.dataset.mode);
+      });
     }
-    $("#error-retry").addEventListener("click", () => state.lastAction?.());
+    $("#error-previous").addEventListener("click", resumeResults);
+    $("#error-setup").addEventListener("click", () => openSetupModal());
     $("#setup-btn").addEventListener("click", () => openSetupModal());
-    $("#setup-close").addEventListener("click", () => closeSetupModal());
-    $("#setup-test").addEventListener("click", () => bindApiCredentials());
-    $("#setup-skip").addEventListener("click", () => skipSetup());
-    $("#setup-modal").addEventListener("click", (event) => {
-      if (event.target.id === "setup-modal") closeSetupModal();
+    $("#setup-link").addEventListener("click", () => openSetupModal(state.pendingSearch));
+    $("#setup-close").addEventListener("click", closeSetupModal);
+    $("#api-toggle").addEventListener("click", () => showCredentials($("#setup-form").classList.contains("hidden")));
+    $("#setup-check").addEventListener("click", checkSetup);
+    $("#setup-form").addEventListener("submit", bindApiCredentials);
+    $("#player-refresh").addEventListener("click", refreshCurrent);
+    $("#mod-filter-btn").addEventListener("click", openModModal);
+    $("#mod-close").addEventListener("click", closeModModal);
+    $("#mod-cancel").addEventListener("click", closeModModal);
+    $("#mod-clear").addEventListener("click", resetModDraft);
+    $("#mod-form").addEventListener("submit", applyModFilter);
+    $("#mod-result-clear").addEventListener("click", () => {
+      clearModResult();
+      jump("dashboard");
+      $("#mod-filter-btn").focus();
     });
-    $("#player-refresh").addEventListener("click", () => refreshCurrent());
-    $("#mod-filter-btn").addEventListener("click", () => openModModal());
-    $("#mod-close").addEventListener("click", () => closeModModal());
-    $("#mod-clear").addEventListener("click", () => {
-      for (const input of document.querySelectorAll("#mod-options input")) {
-        input.checked = false;
-      }
-      for (const row of document.querySelectorAll("#mod-options .mod-row")) {
-        row.classList.remove("active");
-      }
-    });
-    $("#mod-apply").addEventListener("click", () => openPlatformModal());
-    $("#mod-result-clear").addEventListener("click", () => clearModResult());
-    $("#mod-options").addEventListener("change", (event) => {
+    $("#mod-options").addEventListener("change", event => {
       const input = event.target;
-      if (!input.matches('input[type="checkbox"]')) return;
       const row = input.closest(".mod-row");
       if (!row) return;
-      // ✓ and ✗ for the same mod are mutually exclusive.
       if (input.checked) {
-        for (const other of row.querySelectorAll('input[type="checkbox"]')) {
+        for (const other of row.querySelectorAll("input")) {
           if (other !== input) other.checked = false;
         }
       }
-      row.classList.toggle(
-        "active",
-        [...row.querySelectorAll('input[type="checkbox"]')].some((box) => box.checked)
-      );
+      row.classList.toggle("active", Boolean(row.querySelector("input:checked")));
     });
-    $("#mod-modal").addEventListener("click", (event) => {
-      if (event.target.id === "mod-modal") closeModModal();
-    });
-    $("#platform-close").addEventListener("click", () => closePlatformModal());
-    $("#platform-modal").addEventListener("click", (event) => {
-      if (event.target.id === "platform-modal") closePlatformModal();
-    });
-    for (const button of document.querySelectorAll("#platform-modal [data-platform]")) {
-      button.addEventListener("click", () => applyModFilter(button.dataset.platform));
+    for (const [dialog, close] of [[$("#setup-modal"), closeSetupModal], [$("#mod-modal"), closeModModal]]) {
+      dialog.addEventListener("cancel", event => {
+        event.preventDefault();
+        close();
+      });
+      dialog.addEventListener("click", event => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) close();
+      });
     }
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      if (!$("#setup-modal").classList.contains("hidden")) {
-        closeSetupModal();
-      } else if (!$("#platform-modal").classList.contains("hidden")) {
-        closePlatformModal();
-      } else if (!$("#mod-modal").classList.contains("hidden")) {
-        closeModModal();
-      }
-    });
+    document.addEventListener("keydown", handleKey);
+    $("#map-search").addEventListener("input", filterMaps);
     for (const header of document.querySelectorAll("th[data-sort]")) {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.append(...header.childNodes);
+      header.replaceChildren(action);
       header.addEventListener("click", () => {
         const key = header.dataset.sort;
-        if (state.sortKey === key) {
-          state.sortDir *= -1;
-        } else {
+        if (state.sortKey === key) state.sortDir *= -1;
+        else {
           state.sortKey = key;
-          state.sortDir = -1;
+          state.sortDir = key === "miss" ? 1 : -1;
         }
-        if (state.data) {
-          renderTopPlays(state.data.top_plays || [], Boolean(state.data.meta?.local));
-        }
+        renderTopPlays(state.data.top_plays || []);
       });
     }
   }
 
-  async function init() {
-    bind();
-    try {
-      await loadMeta();
-    } catch (error) {
-      showError(`无法连接后端：${error.message}`);
-      return;
+  function relabel() {
+    const api = $("#api-toggle");
+    if ($("#toast").dataset.source) $("#toast").textContent = t($("#toast").dataset.source);
+    api.textContent = api.getAttribute("aria-expanded") === "true" ? t("收起") :
+      state.meta?.api_configured ? t("更换凭据") : t("绑定 API");
+    $("#setup-test").textContent = state.binding ? t("验证中…") : t("保存并测试");
+    if ($("#setup-modal").open) checkSetup();
+    if (state.active) showProgress(state.active);
+    if (state.errorText) $("#error-msg").textContent = t(state.errorText);
+    homeHint(state.hintText, state.pendingSearch);
+    populateLocalPlayers();
+    updateActivity();
+    if (state.data) {
+      const offsets = [...document.querySelectorAll(".table-wrap")].map(el => [el, el.scrollTop, el.scrollLeft]);
+      render(state.data, true);
+      if (state.modResult) renderModResult(state.modResult);
+      for (const [el, top, left] of offsets) el.scrollTo(left, top);
+      updateSections();
     }
-
-    // Deep links keep working through the old query string.
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("local") === "1" || params.get("user")) {
-      const next = params.get("local") === "1"
-        ? `#/local?mode=${params.get("mode") === "all" ? "all" : "official"}${params.get("player") ? `&player=${params.get("player")}` : ""}`
-        : `#/player?user=${encodeURIComponent(params.get("user") || "")}`;
-      window.history.replaceState(null, "", next);
-    }
-
-    if ((window.location.hash || "").replace(/^#\/?/, "")) {
-      route();
-    } else {
-      renderHome();
-    }
-
-    // First run: guide the user through binding the osu! API (and show the
-    // detected lazer / stable paths). Only once per home; reopen from 「设置」.
-    try {
-      const setup = await api("/api/v1/setup");
-      state.setup = setup;
-      if (!setup.api_configured && !setup.onboarded) {
-        openSetupModal();
-      }
-    } catch {
-      /* setup status is optional; the app still works locally */
+    $("#mod-filter-btn").textContent = state.modResult ? t("编辑筛选") : t("筛选成绩");
+    for (const toggle of document.querySelectorAll(".column-toggle")) {
+      toggle.textContent = toggle.getAttribute("aria-expanded") === "true" ? t("精简列") : t("全部列");
     }
   }
 
+  async function init() {
+    try {
+      const [catalog] = await Promise.all([api("/api/v1/ui"), loadMeta()]);
+      ui.init(catalog, relabel);
+      relabel();
+    } catch (error) {
+      showError(t`无法连接后端：${error.message}`, {retry: init});
+      return;
+    }
+    homeHint();
+    const params = new URLSearchParams(location.search);
+    if (params.get("local") === "1" || params.get("user")) {
+      navigate(params.get("local") === "1"
+        ? localHash(params.get("mode") === "all" ? "all" : "official", params.get("player"))
+        : playerHash(params.get("user")), true);
+    }
+    route();
+  }
+
+  history.scrollRestoration = "manual";
+  bind();
   init();
 })();

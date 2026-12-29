@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using osu.Framework.Logging;
@@ -83,15 +84,30 @@ public static class Program
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    private static readonly Dictionary<string, (LocalWorkingBeatmap Working, OsuDifficultyAttributes Difficulty)> DifficultyCache = new();
+    private readonly record struct DifficultyKey(string Path, string? ModsJson, int Mods, bool Legacy, double? Rate);
+
+    private static DifficultyKey keyFor(ScoreInput score) =>
+        new(score.BeatmapPath, score.ModsJson, score.Mods, score.IsLegacy, score.ClockRate);
+
+    private static readonly Dictionary<DifficultyKey, (LocalWorkingBeatmap Working, OsuDifficultyAttributes Difficulty)> DifficultyCache = new();
 
     public static int Main(string[] args)
     {
         Logger.Enabled = false;
         try
         {
+            // The desktop app reads redirected JSON as UTF-8, even when the
+            // current Windows console uses a legacy code page.
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            if (Console.IsOutputRedirected)
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
+            if (Console.IsErrorRedirected)
+                Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
+            if (args.Length == 0 && Console.IsInputRedirected)
+                Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8));
+
             if (args.Length >= 4 && args[0] == "--export-maps")
-                return exportMaps(args[1], args[2], args[3]);
+                return exportMaps(args[1], args[2], args[3], args.ElementAtOrDefault(4));
 
             if (args.Length >= 2 && args[0] == "--realm")
                 return dumpRealm(args[1]);
@@ -105,15 +121,21 @@ public static class Program
                 PropertyNameCaseInsensitive = true,
             }) ?? throw new InvalidOperationException("invalid input JSON");
 
+            // Stream complete JSON lines to the local importer without restarting
+            // the ruleset. Other clients still receive one ordinary JSON document.
+            bool stream = args.Length == 2 && args[1] == "--stream";
+            int done = 0;
+            var remaining = input.Scores.CountBy(keyFor).ToDictionary();
             var results = new List<object>();
             var ruleset = new OsuRuleset();
             bool hasError = false;
 
             foreach (var scoreInput in input.Scores)
             {
+                var key = keyFor(scoreInput);
                 try
                 {
-                    results.Add(Compute(ruleset, scoreInput));
+                    results.Add(Compute(ruleset, scoreInput, key));
                 }
                 catch (Exception ex)
                 {
@@ -125,9 +147,21 @@ public static class Program
                         error = $"{ex.GetType().Name}: {ex.Message}",
                     });
                 }
+                // Most local maps are played only once. Release decoded maps as
+                // soon as their final score is ready, even on a per-score error.
+                if (--remaining[key] == 0)
+                    DifficultyCache.Remove(key);
+
+                done++;
+                if (stream && (done is 20 or 75 || results.Count >= 100 || done == input.Scores.Count))
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(new { results }));
+                    results.Clear();
+                }
             }
 
-            Console.WriteLine(JsonSerializer.Serialize(new { results }, JsonOptions));
+            if (!stream || done == 0)
+                Console.WriteLine(JsonSerializer.Serialize(new { results }, JsonOptions));
             return hasError ? 1 : 0;
         }
         catch (Exception ex)
@@ -137,8 +171,14 @@ public static class Program
         }
     }
 
-    private static int exportMaps(string realmPath, string filesDir, string outDir)
+    private static int exportMaps(string realmPath, string filesDir, string outDir, string? selectionPath)
     {
+        // A desktop import only needs the files behind the player's scores. Resolve
+        // the exact Realm keys from this scan. Never treat a bad list as "all maps".
+        var selection = selectionPath == null ? null
+            : JsonSerializer.Deserialize<Dictionary<int, Guid>>(File.ReadAllText(selectionPath))
+              ?? throw new InvalidDataException("invalid map selection");
+
         Directory.CreateDirectory(outDir);
 
         string realmDir = Path.GetDirectoryName(Path.GetFullPath(realmPath))!;
@@ -151,29 +191,49 @@ public static class Program
         int exported = 0;
         int missing = 0;
 
+        void exportOne(BeatmapInfo beatmap)
+        {
+            var namedFile = beatmap.File;
+            var bytes = namedFile == null ? null : fileStore.Store.Get(namedFile.File.GetStoragePath());
+            if (bytes == null || bytes.Length == 0)
+            {
+                missing++;
+                return;
+            }
+
+            string target = Path.Combine(outDir, $"{beatmap.OnlineID}.osu");
+            string temp = target + $".{Guid.NewGuid():N}.part";
+            try
+            {
+                File.WriteAllBytes(temp, bytes);
+                File.Move(temp, target, overwrite: true);
+                exported++;
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
+        }
+
         access.Run(realm =>
         {
-            foreach (var beatmap in realm.All<BeatmapInfo>().ToList())
+            if (selection == null)
             {
-                if (beatmap.OnlineID <= 0)
-                    continue;
+                foreach (var beatmap in realm.All<BeatmapInfo>())
+                    if (beatmap.OnlineID > 0)
+                        exportOne(beatmap);
+                return;
+            }
 
-                var namedFile = beatmap.File;
-                if (namedFile == null)
+            foreach (var (onlineId, key) in selection)
+            {
+                var beatmap = realm.Find<BeatmapInfo>(key);
+                if (onlineId <= 0 || beatmap == null || beatmap.OnlineID != onlineId)
                 {
                     missing++;
                     continue;
                 }
-
-                byte[]? bytes = fileStore.Store.Get(namedFile.File.GetStoragePath());
-                if (bytes == null || bytes.Length == 0)
-                {
-                    missing++;
-                    continue;
-                }
-
-                File.WriteAllBytes(Path.Combine(outDir, $"{beatmap.OnlineID}.osu"), bytes);
-                exported++;
+                exportOne(beatmap);
             }
         });
 
@@ -205,6 +265,7 @@ public static class Program
                     online_id = score.OnlineID,
                     legacy_online_id = score.LegacyOnlineID,
                     beatmap_id = score.BeatmapInfo?.OnlineID,
+                    beatmap_key = score.BeatmapInfo?.ID,
                     beatmap_hash = score.BeatmapHash,
                     beatmap = score.BeatmapInfo?.ToString(),
                     star_rating = score.BeatmapInfo?.StarRating,
@@ -232,10 +293,8 @@ public static class Program
         return 0;
     }
 
-    private static object Compute(OsuRuleset ruleset, ScoreInput input)
+    private static object Compute(OsuRuleset ruleset, ScoreInput input, DifficultyKey cacheKey)
     {
-        var working = new LocalWorkingBeatmap(input.BeatmapPath);
-
         List<Mod> mods;
 
         if (!string.IsNullOrWhiteSpace(input.ModsJson))
@@ -253,18 +312,17 @@ public static class Program
 
         applyClockRate(mods, input.ClockRate);
 
-        string cacheKey = $"{input.BeatmapPath}|{input.ModsJson}|{input.Mods}";
-
         if (!DifficultyCache.TryGetValue(cacheKey, out var cached))
         {
+            var map = new LocalWorkingBeatmap(input.BeatmapPath);
             var difficultyAttributes = (OsuDifficultyAttributes)ruleset
-                .CreateDifficultyCalculator(working)
+                .CreateDifficultyCalculator(map)
                 .Calculate(mods.ToArray());
-            cached = (working, difficultyAttributes);
+            cached = (map, difficultyAttributes);
             DifficultyCache[cacheKey] = cached;
         }
 
-        working = cached.Working;
+        var working = cached.Working;
         var difficulty = cached.Difficulty;
 
         var score = new ScoreInfo(working.BeatmapInfo, ruleset.RulesetInfo)

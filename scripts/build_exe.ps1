@@ -39,7 +39,14 @@ if (-not $SkipBridge -or -not (Test-Path $bridgeOut)) {
     if (-not (Test-Path $dotnet)) {
         throw "dotnet SDK not found. Install .NET 10 SDK, or run with -SkipBridge if tools\osu-pp-bridge\publish\osu-pp-bridge.exe already exists."
     }
-    & $dotnet publish tools\osu-pp-bridge\osu-pp-bridge.csproj `
+    # The .NET 10 SourceLink target rejects 64-character Git object IDs.
+    $sourceOptions = @()
+    if ((Get-Command git -ErrorAction SilentlyContinue) -and
+        (Test-Path (Join-Path $root ".git")) -and
+        ((git rev-parse --show-object-format) -eq "sha256")) {
+        $sourceOptions = @("-p:EnableSourceControlManagerQueries=false", "-p:EnableSourceLink=false")
+    }
+    & $dotnet publish tools\osu-pp-bridge\osu-pp-bridge.csproj @sourceOptions `
         -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
         -p:EnableCompressionInSingleFile=true -o tools\osu-pp-bridge\publish

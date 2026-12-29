@@ -1,22 +1,23 @@
-"""Mod filter dialog (✓ include / × exclude per mod) and platform chooser."""
+"""Edit platform and mod rules together, then apply them as one change."""
 
 from __future__ import annotations
 
-from typing import Any
+from functools import partial
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from app.analysis.mod_filter import available_mods, available_platforms
 from desktop import widgets
 from desktop.i18n import t as tr
 
@@ -25,67 +26,11 @@ def mod_options(payload: dict) -> list[dict]:
     """Mod buckets present in the active pool: [{id, count}]."""
     available = payload.get("available_mods")
     if isinstance(available, list) and available:
-        return [{"id": str(item.get("id")), "count": int(item.get("count") or 0)} for item in available]
-
-    breakdown = payload.get("mods_breakdown") or []
-    if breakdown:
         return [
-            {"id": str(item.get("mod")), "count": int(item.get("count") or 0)}
-            for item in breakdown
-            if str(item.get("mod") or "").upper() not in {"NM"}
+            {"id": str(item.get("id")), "count": int(item.get("count") or 0)} for item in available
         ]
 
-    counts: dict[str, int] = {}
-    for play in payload.get("top_plays") or []:
-        text = str(play.get("mods") or "").upper()
-        if not text or text == "NM":
-            continue
-        buckets = set()
-        for index in range(0, len(text), 2):
-            part = text[index : index + 2]
-            if len(part) == 2 and part.isalpha():
-                buckets.add("DT(NC)" if part in {"DT", "NC"} else part)
-        for bucket in buckets:
-            counts[bucket] = counts.get(bucket, 0) + 1
-    return [{"id": name, "count": count} for name, count in sorted(counts.items(), key=lambda kv: -kv[1])]
-
-
-class PlatformDialog(QDialog):
-    """Choose all / stable / lazer after confirming the mod selection."""
-
-    def __init__(self, parent, counts: dict[str, int]) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(tr("选择成绩平台"))
-        self.setModal(True)
-        self.setFixedWidth(520)
-        self.platform: str | None = None
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
-        layout.addWidget(widgets.label("选择成绩平台", role="cardTitle"))
-        layout.addWidget(
-            widgets.label("只统计所选平台的成绩（stable / lazer 按成绩来源区分）。", role="muted", wrap=True)
-        )
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        config = [
-            ("stable", "仅 stable（{n}）", counts.get("stable", 0), "platform"),
-            ("lazer", "仅 lazer（{n}）", counts.get("lazer", 0), "platform"),
-            ("all", "全部（{n}）", counts.get("all", 0), "platformPrimary"),
-        ]
-        for key, template, number, role in config:
-            button = QPushButton(tr(template, n=widgets.fmt_int(number)))
-            button.setProperty("role", role)
-            button.setEnabled(number > 0)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _=False, k=key: self._choose(k))
-            row.addWidget(button, 1)
-        layout.addLayout(row)
-
-    def _choose(self, platform: str) -> None:
-        self.platform = platform
-        self.accept()
+    return available_mods(payload.get("score_index") or payload.get("top_plays") or [])
 
 
 class ModFilterDialog(QDialog):
@@ -97,11 +42,17 @@ class ModFilterDialog(QDialog):
         payload: dict,
         include: list[str] | None = None,
         exclude: list[str] | None = None,
+        platform: str = "all",
+        query=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(tr("筛选模组"))
+        self.setWindowTitle(tr("筛选成绩"))
         self.setModal(True)
-        self.setMinimumWidth(820)
+        self.setFixedWidth(720)
+        self.query = query
+        self.filter_result = None
+        self.platform = platform
+        self._busy = False
         self.options = mod_options(payload)
         self._picks: dict[str, dict[str, QPushButton]] = {}
         self._rows: dict[str, QFrame] = {}
@@ -111,12 +62,38 @@ class ModFilterDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 18, 20, 18)
         outer.setSpacing(10)
+        outer.addWidget(widgets.label("选择成绩平台", role="cardTitle"))
+        pool = payload.get("pool_platforms") or available_platforms(
+            payload.get("score_index") or payload.get("top_plays") or []
+        )
+        counts = {name: int(pool.get(name) or 0) for name in ("stable", "lazer")}
+        counts["all"] = sum(counts.values())
+        self.platform_buttons = {}
+        self.platform_group = QButtonGroup(self)
+        platforms = QHBoxLayout()
+        for key, caption in (
+            ("all", "全部（{n}）"),
+            ("stable", "仅 stable（{n}）"),
+            ("lazer", "仅 lazer（{n}）"),
+        ):
+            text = tr(caption, n=widgets.fmt_int(counts[key]))
+            button = QPushButton(text.replace("（", " (").replace("）", ")"))
+            button.setProperty("role", "platform")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setEnabled(key == "all" or counts[key] > 0)
+            self.platform_group.addButton(button)
+            self.platform_buttons[key] = button
+            platforms.addWidget(button, 1)
+        selected = platform if counts.get(platform) else "all"
+        self.platform_buttons[selected].setChecked(True)
+        outer.addLayout(platforms)
+        outer.addSpacing(6)
         outer.addWidget(widgets.label("筛选模组", role="cardTitle"))
         outer.addWidget(
             widgets.label(
-                "每个模组有两个框：✓ 只统计包含该模组、× 只统计不包含该模组；两个都不选表示可以包含也可以不包含。"
-                "例如 ✓HR + ×DT：统计所有含 HR、不含 DT/NC 的成绩（HRHD、HRFL 等都算）。"
-                "全部不选 = 全部成绩。DT 与 NC 合并在 DT(NC)；CL 是单独的模组。",
+                "✓ 必须包含，× 必须排除。不选则不限。DT 与 NC 合并统计。",
                 role="muted",
                 wrap=True,
             )
@@ -125,7 +102,7 @@ class ModFilterDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMaximumHeight(430)
+        scroll.setFixedHeight(min(270, max(58, 50 * ((len(self.options) + 1) // 2))))
         container = QWidget()
         grid = QGridLayout(container)
         grid.setContentsMargins(0, 0, 6, 0)
@@ -134,40 +111,39 @@ class ModFilterDialog(QDialog):
         for index, option in enumerate(self.options):
             row = self._build_row(option)
             grid.addWidget(row, index // 2, index % 2)
-            if index >= len(self.options) - 2:
-                grid.setRowStretch(index // 2 + 1, 1)
+        grid.setRowStretch((len(self.options) + 1) // 2, 1)
+        if not self.options:
+            grid.addWidget(widgets.label("当前没有可选模组，仍可按平台筛选。", role="muted"))
         scroll.setWidget(container)
         outer.addWidget(scroll)
 
-        hint = widgets.label(
-            tr(
-                "共 {n} 个模组可选：✓ 表示只统计包含、× 表示只统计不包含，两个都不选表示都可以；全部不选 = 全部成绩。",
-                n=len(self.options),
-            ),
-            role="muted",
-            wrap=True,
-        )
-        outer.addWidget(hint)
-
+        self.message = widgets.label("", role="setupError", wrap=True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.hide()
+        outer.addWidget(self.message)
         actions = QHBoxLayout()
+        self.clear_button = QPushButton(tr("重置"))
+        self.clear_button.clicked.connect(self._clear)
+        self.clear_button.setAutoDefault(False)
+        actions.addWidget(self.clear_button)
         actions.addStretch(1)
-        clear_button = QPushButton("清空")
-        clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear_button.clicked.connect(self._clear)
-        apply_button = QPushButton("筛选")
-        apply_button.setProperty("role", "primary")
-        apply_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        apply_button.clicked.connect(self._apply)
-        actions.addWidget(clear_button)
-        actions.addWidget(apply_button)
+        cancel = QPushButton(tr("取消"))
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        self.apply_button = QPushButton(tr("应用筛选"))
+        self.apply_button.setProperty("role", "primary")
+        self.apply_button.setDefault(True)
+        self.apply_button.clicked.connect(self._apply)
+        actions.addWidget(self.apply_button)
+        for button in (self.clear_button, cancel, self.apply_button):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         outer.addLayout(actions)
 
-        # restore previous selection
         for mod_id in self.include:
             self._set_pick(mod_id, "in")
         for mod_id in self.exclude:
             self._set_pick(mod_id, "out")
-        widgets.localize_buttons(self)
 
     def _build_row(self, option: dict) -> QFrame:
         mod_id = option["id"]
@@ -177,10 +153,9 @@ class ModFilterDialog(QDialog):
         layout.setContentsMargins(10, 5, 8, 5)
         layout.setSpacing(6)
 
-        name = widgets.label(mod_id, role="cardTitle")
-        name.setStyleSheet("font-size:13px;font-weight:700;")
-        layout.addWidget(name)
-        layout.addWidget(widgets.mod_icon_row(mod_id, 17))
+        icons = widgets.ModIcons(mod_id, 22)
+        frame.setToolTip(widgets.mod_text(mod_id))
+        layout.addWidget(icons)
         layout.addStretch(1)
         layout.addWidget(widgets.label(widgets.fmt_int(option["count"]), role="muted"))
 
@@ -189,13 +164,16 @@ class ModFilterDialog(QDialog):
         in_button.setProperty("kind", "in")
         in_button.setCheckable(True)
         in_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        in_button.setToolTip(tr("只统计包含 {mod} 的成绩", mod=mod_id))
+        in_button.setToolTip(tr("只统计包含 {mod} 的成绩", mod=mod_id) + "\n" + widgets.mod_text(mod_id))
         out_button = QPushButton("×")
         out_button.setProperty("role", "modPick")
         out_button.setProperty("kind", "out")
         out_button.setCheckable(True)
         out_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        out_button.setToolTip(tr("只统计不包含 {mod} 的成绩", mod=mod_id))
+        out_button.setToolTip(tr("只统计不包含 {mod} 的成绩", mod=mod_id) + "\n" + widgets.mod_text(mod_id))
+        for button in (in_button, out_button):
+            button.setAccessibleName(button.toolTip())
+            button.setAutoDefault(False)
         layout.addWidget(in_button)
         layout.addWidget(out_button)
 
@@ -227,6 +205,8 @@ class ModFilterDialog(QDialog):
         self._refresh_row(mod_id)
 
     def _clear(self) -> None:
+        self.platform_buttons["all"].setChecked(True)
+        self.message.hide()
         for buttons in self._picks.values():
             buttons["in"].setChecked(False)
             buttons["out"].setChecked(False)
@@ -234,13 +214,40 @@ class ModFilterDialog(QDialog):
             self._refresh_row(mod_id)
 
     def _apply(self) -> None:
-        include: list[str] = []
-        exclude: list[str] = []
-        for mod_id, buttons in self._picks.items():
-            if buttons["in"].isChecked():
-                include.append(mod_id)
-            elif buttons["out"].isChecked():
-                exclude.append(mod_id)
-        self.include = include
-        self.exclude = exclude
+        if self._busy:
+            return
+        self.include = [mod for mod, pick in self._picks.items() if pick["in"].isChecked()]
+        self.exclude = [mod for mod, pick in self._picks.items() if pick["out"].isChecked()]
+        self.platform = next(k for k, b in self.platform_buttons.items() if b.isChecked())
+        if self.query is None:
+            self.accept()
+            return
+        self.message.hide()
+        self._set_busy(True)
+        # Parent the worker outside the dialog. Cancel can safely discard the
+        # draft while a full local score index is still being read.
+        task = widgets.BackgroundTask(self.parentWidget())
+        task.done.connect(self._on_result)
+        task.failed.connect(self._on_error)
+        task.done.connect(task.deleteLater)
+        task.failed.connect(task.deleteLater)
+        task.run(partial(self.query, ",".join(self.include), ",".join(self.exclude), self.platform))
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for child in [*self._rows.values(), self.clear_button, self.apply_button]:
+            child.setEnabled(not busy)
+        for button in self.platform_buttons.values():
+            if busy:
+                button.setProperty("available", button.isEnabled())
+            button.setEnabled(not busy and bool(button.property("available")))
+        self.apply_button.setText(tr("筛选中…") if busy else tr("应用筛选"))
+
+    def _on_result(self, result: dict) -> None:
+        self.filter_result = result
         self.accept()
+
+    def _on_error(self, error: str) -> None:
+        self._set_busy(False)
+        self.message.setText(tr("筛选失败，请重试。{error}", error=error))
+        self.message.show()

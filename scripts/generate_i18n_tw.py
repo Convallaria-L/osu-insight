@@ -25,6 +25,10 @@ def main() -> int:
             text = path.read_text(encoding="utf-8")
             chars.update(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
 
+    for path in (ROOT / "web").iterdir():
+        if path.suffix in (".js", ".html", ".json"):
+            chars.update(ch for ch in path.read_text(encoding="utf-8") if "\u4e00" <= ch <= "\u9fff")
+
     mapping: dict[str, str] = {}
     for ch in sorted(chars):
         converted = zhconv.convert(ch, "zh-tw")

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.3.2"
 
 
 def _default_root() -> Path:
@@ -27,6 +27,8 @@ def _default_root() -> Path:
 
 
 ROOT = _default_root().resolve()
+# A source checkout keeps its shipped assets when the writable data directory changes.
+ASSET_ROOT = ROOT if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 SETTINGS_FILE = ROOT / "settings.json"
 
 
@@ -53,12 +55,15 @@ class Settings(BaseSettings):
     port: int = 8000
     log_level: str = "INFO"
 
-    # Set once the first-run guide was shown (binding API or choosing "later").
+    # Kept for compatibility with existing settings and API clients.
     onboarded: bool = False
 
     # Desktop UI preferences (persisted in settings.json).
     theme: str = "dark"
     language: str = "zh_CN"
+    lazer_directory: str = ""
+    stable_directory: str = ""
+    local_directories_changed_at: float = 0.0
 
     @property
     def api_configured(self) -> bool:
@@ -84,6 +89,9 @@ def apply_saved_settings(settings: Settings) -> None:
         "onboarded",
         "theme",
         "language",
+        "lazer_directory",
+        "stable_directory",
+        "local_directories_changed_at",
     ):
         if key in saved:
             setattr(settings, key, saved[key])

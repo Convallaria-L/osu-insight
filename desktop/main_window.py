@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
-import math
-from datetime import date, datetime, timedelta
-from pathlib import Path
-from typing import Any
+from functools import partial
+from html import escape
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap, QRadialGradient
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QKeySequence,
+    QPainter,
+    QRadialGradient,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,10 +27,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -36,14 +38,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import setup as setup_state
 from app.analysis.mod_filter import split_mods, without_classic
-from app.config import ROOT, save_settings
-from app.services import LOCAL_PLAYERS_DIR
-from desktop import i18n, theme, widgets
-from desktop.i18n import LANGUAGES, current_language, language_name, set_language
-from desktop.i18n import t as tr, t_dynamic
-from desktop.mod_dialog import ModFilterDialog, PlatformDialog
+from app.config import save_settings
+from desktop import profile, theme, widgets
+from desktop.artwork import ArtCache, HomeScene, artwork
+from desktop.comparison import ComparisonPanel, cancel_comparison
+from desktop.i18n import LANGUAGES, current_language, language_name, set_language, t_dynamic
+from desktop.i18n import t as tr
+from desktop.live import LivePanel, enter
+from desktop.mod_dialog import ModFilterDialog
+from desktop.navigation import AnalysisTask, player_name
 from desktop.setup_dialog import SetupDialog
 from desktop.widgets import fmt_date, fmt_int, fmt_pp, label
 
@@ -68,7 +72,7 @@ class _GlowBackground(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor(theme.BG))
+        painter.fillRect(self.rect(), QColor(theme.FLOOR))
         width, height = max(1, self.width()), max(1, self.height())
 
         def glow(cx: float, cy: float, radius: float, value: str) -> None:
@@ -101,7 +105,7 @@ class _ClickableFrame(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, api, *, auto_setup: bool = True) -> None:
+    def __init__(self, api) -> None:
         super().__init__()
         self.api = api
         self.data: dict | None = None
@@ -114,35 +118,44 @@ class MainWindow(QMainWindow):
         self.mod_exclude: list[str] = []
         self.filter_result: dict | None = None
         self.filter_card: QFrame | None = None
-        self._job_id: str | None = None
-        self._poll_timer: QTimer | None = None
-        self._after_job = None
+        self._jobs: dict[str, AnalysisTask] = {}
+        self._active_task: AnalysisTask | None = None
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(600)
+        self._poll_timer.timeout.connect(self._poll_job)
         self._retry_action = None
+        self._error_source = ""
+        self._error_details = ""
+        self._error_settings = False
+        self._cache_action = None
+        self._home_hint = ""
+        self._home_action = None
         self._sort_key = "pp"
         self._sort_dir = -1
-        self._top_holder: QVBoxLayout | None = None
-        self._setup_dialog: SetupDialog | None = None
-        self._first_setup_pending = False
-        self._loading_title_raw = ""
-        self._loading_msg_raw = ""
-        self._error_source = ""
-        self._previous_prefs: dict[str, str] = {}
-        # API avatar download / cache (local players keep the initials avatar).
-        self._network = QNetworkAccessManager(self)
-        self._avatar_label: QLabel | None = None
-        self._avatar_url = ""
-        self._avatar_pending: set[str] = set()
-        self._avatar_failed: set[str] = set()
+        self._table_query = ""
+        self._expanded_columns: bool | None = None
+        self._sections: dict[str, QWidget] = {}
+        self._sections_ready = False
+        self._dashboard_dirty = False
+        self._saved_scroll = (0, 0, 0)
+        self.art_cache = ArtCache(self)
+        self._profile_prefs = {}
+        self.comparison: ComparisonPanel | None = None
 
         self.setWindowTitle("osu-insight")
-        self.resize(1340, 960)
-        self.setMinimumSize(1120, 760)
+        screen = self.screen().availableGeometry()
+        self.setMinimumSize(900, 570)
+        self.resize(min(1340, screen.width() - 40), min(960, screen.height() - 60))
         self._build_ui()
         self._refresh_local_players()
         self._update_meta()
         self._show_home()
-        if auto_setup:
-            QTimer.singleShot(150, self._maybe_first_run_setup)
+        QTimer.singleShot(0, self.home_page, lambda: enter(self.home_page))
+        for sequence, callback in (
+            ("Ctrl+K", self._show_home), ("Escape", self._back), ("Ctrl+F", self._find_map),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(callback)
 
     # ------------------------------------------------------------------ UI shell
     def _build_ui(self) -> None:
@@ -162,25 +175,28 @@ class MainWindow(QMainWindow):
             f"QWidget#topbar {{ background: {theme.TOPBAR_BG}; border-bottom: 1px solid {theme.LINE}; }}"
         )
         bar = QHBoxLayout(topbar)
-        bar.setContentsMargins(36, 12, 36, 12)
-        bar.setSpacing(12)
+        bar.setContentsMargins(26, 9, 26, 9)
+        bar.setSpacing(6)
         self.brand_button = _ClickableFrame()
         self.brand_button.setObjectName("brandWidget")
         self.brand_button.setCursor(Qt.CursorShape.PointingHandCursor)
         brand_layout = QHBoxLayout(self.brand_button)
         brand_layout.setContentsMargins(0, 0, 0, 0)
         brand_layout.setSpacing(8)
+        mark = QLabel()
+        mark.setPixmap(artwork("mark", 72).scaled(31, 31, Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.SmoothTransformation))
+        mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        brand_layout.addWidget(mark)
         brand_text = label(
             f"osu!<span style='color:{theme.PINK};'>insight</span>", role="brand"
         )
         brand_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         brand_layout.addWidget(brand_text)
-        beta = QLabel("beta")
-        beta.setProperty("role", "brandBadge")
-        beta.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        brand_layout.addWidget(beta)
         self.brand_button.clicked.connect(self._show_home)
         bar.addWidget(self.brand_button)
+        bar.addSpacing(12)
+        bar.addStretch()
 
         self.theme_button = QPushButton(self._theme_button_text())
         self.theme_button.setProperty("role", "topbarButton")
@@ -197,22 +213,49 @@ class MainWindow(QMainWindow):
         self.language_button.setToolTip(tr("界面语言"))
         self.language_button.setMenu(self._build_language_menu())
         bar.addWidget(self.language_button)
-        bar.addStretch(1)
-        self.meta_label = label("加载中…", role="muted")
-        bar.addWidget(self.meta_label)
         self.settings_button = QPushButton("设置")
         self.settings_button.setProperty("role", "topbarButton")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_button.clicked.connect(self._open_setup)
         bar.addWidget(self.settings_button)
-        self.close_button = QPushButton("✕")
-        self.close_button.setProperty("role", "closeBig")
+        self.close_button = QPushButton(tr("返回主页"))
+        self.close_button.setProperty("role", "topbarButton")
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_button.setToolTip("返回主页")
+        self.close_button.setToolTip(tr("返回主页") + "  ·  Ctrl+K")
         self.close_button.clicked.connect(self._show_home)
-        self.close_button.setVisible(False)
         bar.addWidget(self.close_button)
         outer.addWidget(topbar)
+
+        self.nav = QFrame()
+        self.nav.setObjectName("sectionBar")
+        nav_row = QHBoxLayout(self.nav)
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+        self.nav_buttons = {}
+        self._extra_nav = []
+        for key, text in (
+            ("overview", "概览"), ("top", "Top 200"), ("compare", "技能对比"), ("skills", "三维技能"),
+            ("filter", "筛选结果"), ("mods", "Mods / Tags"), ("trend", "趋势"), ("dist", "分布"),
+        ):
+            button = QPushButton(tr(text))
+            button.setProperty("role", "nav")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _, target=key: self._jump(target))
+            self.nav_buttons[key] = button
+            nav_row.addWidget(button)
+        self.nav_more = self._button("更多 ▼", self._nav_menu, "topbarButton")
+        self.nav_more.setCheckable(True)
+        nav_row.addWidget(self.nav_more)
+        nav_row.addSpacing(6)
+        self.filter_button = QPushButton(tr("筛选成绩"))
+        self.filter_button.setProperty("role", "primarySmall")
+        self.filter_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.filter_button.clicked.connect(self._open_mod_filter)
+        nav_row.addWidget(self.filter_button)
+        self._sections_ready = False
+        self.nav.hide()
+        bar.insertWidget(2, self.nav)
 
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
@@ -224,12 +267,7 @@ class MainWindow(QMainWindow):
         for page in (self.home_page, self.loading_page, self.error_page, self.dashboard_page):
             self.stack.addWidget(page)
 
-        footer = QHBoxLayout()
-        footer.setContentsMargins(36, 6, 36, 10)
-        footer.addWidget(label("osu! insight · local first", role="footnote"))
-        footer.addStretch(1)
-        footer.addWidget(label("数据来自 osu! API v2 · 估算值均标注可信度", role="footnote"))
-        outer.addLayout(footer)
+        self.stack.currentChanged.connect(self._page_changed)
         widgets.localize_buttons(self)
 
     # ------------------------------------------------------------- preferences
@@ -273,10 +311,11 @@ class MainWindow(QMainWindow):
             )
             if getattr(self, "home_title", None) is not None:
                 self.home_title.setText(self._home_title_html())
-            if self.stack.currentWidget() is self.dashboard_page and self.data is not None:
-                self._render_dashboard(self.data, keep_scroll=True)
-            else:
-                self.update()
+            if self.data is not None:
+                if self.stack.currentWidget() is self.dashboard_page:
+                    self._render_dashboard(self.data, keep_scroll=True)
+                else:
+                    self._dashboard_dirty = True
         finally:
             self.setUpdatesEnabled(True)
             self.update()
@@ -290,46 +329,16 @@ class MainWindow(QMainWindow):
             self.setUpdatesEnabled(True)
             self.update()
 
-    def _cached_local_payload(self) -> dict | None:
-        """Return cached local data when the lazer Realm / stable db is unchanged."""
-        if not self.local_players:
-            return None
-        player_id = self.local_player or self.local_players[0].get("id")
-        if player_id is None:
-            return None
-        payload_path = LOCAL_PLAYERS_DIR / str(player_id) / "official.json"
-        if not payload_path.exists():
-            return None
-        try:
-            payload_mtime = payload_path.stat().st_mtime
-            paths = setup_state.local_paths()
-            sources = [
-                Path(paths["lazer"]["path"]),
-                Path(paths["stable"]["path"]) / "scores.db",
-            ]
-            if any(
-                source.exists() and source.stat().st_mtime > payload_mtime + 2.0
-                for source in sources
-            ):
-                return None
-            payload = self.api.local_payload("official", str(player_id))
-        except Exception:  # noqa: BLE001 - fall back to a full import
-            return None
-        if not payload or not payload.get("top_plays"):
-            return None
-        self.local_player = player_id
-        return payload
-
     def _build_language_menu(self) -> QMenu:
-        menu = QMenu(self)
-        current = current_language()
+        menu = QMenu(self.language_button)
+        current = getattr(self.api.settings, "language", current_language())
         for code, name in LANGUAGES:
-            action = menu.addAction(("● " if code == current else "　 ") + name)
+            action = menu.addAction(("● " if code == current else "　 ") + (tr(name) if code == "system" else name))
             action.triggered.connect(lambda _checked=False, c=code: self._set_language(c))
         return menu
 
     def _set_language(self, code: str) -> None:
-        if code == current_language():
+        if code == getattr(self.api.settings, "language", current_language()):
             return
         set_language(code)
         try:
@@ -343,164 +352,183 @@ class MainWindow(QMainWindow):
             self.setUpdatesEnabled(True)
             self.update()
 
+    def _release_dashboard(self, *, cancel: bool) -> None:
+        """Detach the current view before Qt deletes its widget tree.
+
+        An offscreen dashboard is rebuilt lazily. Retain the model and job ID
+        across language changes, never a timer owned by the previous page.
+        """
+        self._sections_ready = False
+        self._sections.clear()
+        self.filter_card = None
+        if self.comparison is not None:
+            self.comparison.pause_polling()
+            self.comparison = None
+        if cancel:
+            cancel_comparison(self.api, self._profile_prefs)
+
     def _rebuild_for_preferences(self) -> None:
-        """Rebuild the whole window in the new theme/language, keeping state."""
-        was_loading = self.stack.currentWidget() is self.loading_page
-        was_error = self.stack.currentWidget() is self.error_page
-        was_dashboard = self.stack.currentWidget() is self.dashboard_page
+        page = self.stack.currentIndex()
         home_text = self.user_input.text()
-        scroll_value = self.dash_scroll.verticalScrollBar().value()
-        loading_progress = self.progress.value()
+        self._remember_scroll()
+        self._release_dashboard(cancel=False)
+        self._dashboard_dirty = self.data is not None
         self._build_ui()
-        self._refresh_local_players()
+        self.user_input.setText(home_text)
         self._update_meta()
-        # Do NOT call _show_home() here: it stops the job poller.  A theme or
-        # language switch during an analysis/import must keep polling.
-        if was_loading:
-            self._show_loading(self._loading_title_raw, self._loading_msg_raw, loading_progress / 100)
-            self.progress.setValue(loading_progress)
-        elif was_error:
-            self._show_error(self._error_source)
-        elif was_dashboard and self.data is not None:
-            self._render_dashboard(self.data)
-            QTimer.singleShot(
-                0, lambda: self.dash_scroll.verticalScrollBar().setValue(scroll_value)
+        self._set_home_hint(self._home_hint, self._home_action)
+        if page == self.stack.indexOf(self.loading_page) and self._active_task:
+            self._show_progress(self._active_task)
+        elif page == self.stack.indexOf(self.error_page):
+            self._show_error(
+                self._error_source, details=self._error_details, retry=self._retry_action,
+                settings=self._error_settings, cache=self._cache_action,
             )
+        elif page == self.stack.indexOf(self.dashboard_page):
+            self._resume_dashboard()
         else:
             self._show_home()
-            if home_text:
-                self.user_input.setText(home_text)
+
+    @staticmethod
+    def _button(caption: str, action, role: str = "") -> QPushButton:
+        button = QPushButton(tr(caption))
+        if role:
+            button.setProperty("role", role)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(action)
+        return button
 
     def _build_home_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
+        page = HomeScene()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(24, 16, 24, 16)
+        panel = QWidget()
+        panel.setMaximumWidth(760)
+        row.addWidget(panel, 1)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         layout.addStretch(1)
-        kicker = label(
-            f"<span style='letter-spacing:2.5px;'>{tr('OSU! INSIGHT · 玩家成绩查询与分析')}</span>",
-            role="heroKicker",
-        )
-        kicker.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(kicker)
-        title = QLabel(self._home_title_html())
-        self.home_title = title
-        title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(title)
-        subtitle = label(
-            "输入 osu! 用户名，拉取官方 best 200，用官方 ppy.osu.Game 引擎重算 pp，"
-            "拆解三维技能、Mods、Tags 与分布。",
-            role="heroSub",
-            wrap=True,
-        )
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        # Keep the label full-width (no max-width): a narrower label in a VBox
-        # starts at the left edge, which made the small text above the search
-        # box look off-centre (and clipped when aligned with AlignHCenter).
+        self.home_title = QLabel(self._home_title_html())
+        self.home_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.home_title)
+        subtitle = label("查看 Top 200、pp 构成和技能分布", role="heroSub")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(subtitle)
-        layout.addSpacing(6)
+        layout.addSpacing(14)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(10)
-        search_row.addStretch(1)
         self.user_input = QLineEdit()
         self.user_input.setObjectName("homeInput")
-        self.user_input.setPlaceholderText(tr("输入 osu! 用户名，例如 @mrekk"))
-        self.user_input.setMinimumWidth(520)
-        self.user_input.setMaximumWidth(660)
+        self.user_input.setPlaceholderText(tr("用户名、玩家 ID 或 osu! 主页链接"))
+        self.user_input.setAccessibleName(tr("搜索玩家"))
+        self.user_input.setClearButtonEnabled(True)
         self.user_input.returnPressed.connect(self._search)
-        search_row.addWidget(self.user_input, 4)
-        self.search_button = QPushButton("搜索")
-        self.search_button.setProperty("role", "bigPrimary")
-        self.search_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.search_button.clicked.connect(self._search)
+        self.user_input.textEdited.connect(lambda: self._set_home_hint(""))
+        search_row.addWidget(self.user_input, 1)
+        self.search_button = self._button("搜索", self._search, "bigPrimary")
         search_row.addWidget(self.search_button)
-        search_row.addStretch(1)
         layout.addLayout(search_row)
-        layout.addSpacing(4)
 
-        local_row = QVBoxLayout()
-        local_row.setSpacing(6)
-        self.local_button = QPushButton("分析本地成绩")
-        self.local_button.setProperty("role", "localBig")
-        self.local_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.local_button.setFixedWidth(200)
-        self.local_button.clicked.connect(self._analyze_local)
-        wrap = QHBoxLayout()
-        wrap.addStretch(1)
-        wrap.addWidget(self.local_button)
-        wrap.addStretch(1)
-        local_row.addLayout(wrap)
-        note = label(
-            "读取本机 lazer（client.realm）与 stable（scores.db）的本地成绩，合并后按官方规则重算 pp，显示 Top 200 与平台来源。",
-            role="muted",
-            wrap=True,
+        status = QHBoxLayout()
+        self.home_status = label("", role="muted", wrap=True)
+        self.home_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.setup_link = self._button("绑定 API", self._open_setup, "inline")
+        status.addWidget(self.home_status, 1)
+        status.addWidget(self.setup_link)
+        layout.addLayout(status)
+        layout.addSpacing(12)
+        shortcuts = QHBoxLayout()
+        shortcuts.setSpacing(12)
+        self.local_button = self._button("分析本地成绩", self._analyze_local, "localBig")
+        self.local_button.setToolTip(tr("读取 lazer，合并同名玩家的 stable 成绩"))
+        self.demo_button = self._button(
+            "查看演示", lambda: self._analyze_api("demo_player"), "localBig"
         )
-        note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        local_row.addWidget(note)
-        layout.addLayout(local_row)
-        layout.addSpacing(8)
-        hero_note = label("本地运行 · 只读公开数据 · 与 osu! / ppy Pty Ltd 无隶属关系", role="muted")
-        hero_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(hero_note)
-        layout.addStretch(1)
+        self.demo_button.setToolTip(tr("用合成成绩体验分析，无需配置 API"))
+        shortcuts.addWidget(self.local_button, 1)
+        shortcuts.addWidget(self.demo_button, 1)
+        layout.addLayout(shortcuts)
+        self.activity = QScrollArea()
+        self.activity.setFrameShape(QFrame.Shape.NoFrame)
+        self.activity.setWidgetResizable(True)
+        self.activity.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        activity_list = QWidget()
+        self.activity_layout = QVBoxLayout(activity_list)
+        self.activity_layout.setContentsMargins(0, 0, 0, 0)
+        self.activity_layout.setSpacing(4)
+        self.activity.setWidget(activity_list)
+        self.activity_buttons = {}
+        layout.addWidget(self.activity)
+        layout.addStretch(2)
         return page
 
     def _build_loading_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.addStretch(1)
-        card = QFrame()
-        card.setObjectName("card")
-        card.setMaximumWidth(640)
-        inner = QVBoxLayout(card)
-        inner.setContentsMargins(22, 20, 22, 20)
-        inner.setSpacing(10)
-        self.loading_title = label("正在分析…", role="cardTitle")
+        layout.setContentsMargins(23, 14, 23, 16)
+        layout.setSpacing(12)
+        self.loading_spacer = QWidget()
+        layout.addWidget(self.loading_spacer, 1)
+        card, body = widgets.card()
+        card.layout().setContentsMargins(19, 9, 19, 11)
+        body.setSpacing(5)
+        self.loading_card = card
+        self.loading_area = QHBoxLayout()
+        layout.addLayout(self.loading_area)
+        self.loading_area.addWidget(card)
+        header = QHBoxLayout()
+        self.loading_title = label("", role="cardTitle", wrap=True)
+        self.loading_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.elapsed_label = label("", role="muted")
+        header.addWidget(self.loading_title)
+        header.addSpacing(8)
+        header.addWidget(self.elapsed_label)
+        header.addWidget(self._button("后台运行", self._show_home))
+        body.addLayout(header)
         self.loading_msg = label("准备中", role="muted", wrap=True)
+        self.loading_msg.setTextFormat(Qt.TextFormat.PlainText)
+        header.insertWidget(2, self.loading_msg, 1)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
         self.progress.setFixedHeight(8)
         self.progress.setTextVisible(False)
-        inner.addWidget(self.loading_title)
-        inner.addWidget(self.loading_msg)
-        inner.addWidget(self.progress)
-        wrap = QHBoxLayout()
-        wrap.addStretch(1)
-        wrap.addWidget(card)
-        wrap.addStretch(1)
-        layout.addLayout(wrap)
-        layout.addStretch(1)
+        body.addWidget(self.progress)
+        self.loading_hint = label("返回主页后任务会继续，可随时查看进度。", role="muted", wrap=True)
+        body.addWidget(self.loading_hint)
+        self.live = LivePanel(self.art_cache)
+        layout.addWidget(self.live, 10)
+        self.loading_bottom = QWidget()
+        layout.addWidget(self.loading_bottom, 1)
         return page
 
     def _build_error_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.addStretch(1)
-        card = QFrame()
-        card.setObjectName("card")
-        card.setMaximumWidth(640)
-        inner = QVBoxLayout(card)
-        inner.setContentsMargins(22, 20, 22, 20)
-        inner.setSpacing(10)
-        inner.addWidget(label("出错了", role="cardTitle"))
+        card, body = widgets.card("未能完成分析")
+        card.setFixedWidth(660)
         self.error_label = label("", wrap=True, selectable=True)
-        inner.addWidget(self.error_label)
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
+        body.addWidget(self.error_label)
+        self.details_toggle = self._button("错误详情", self._toggle_error_details, "inline")
+        self.details_toggle.setCheckable(True)
+        body.addWidget(self.details_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.error_detail_box = QPlainTextEdit()
+        self.error_detail_box.setReadOnly(True)
+        self.error_detail_box.setAccessibleName(tr("错误详情"))
+        self.error_detail_box.setMaximumHeight(160)
+        body.addWidget(self.error_detail_box)
         row = QHBoxLayout()
-        self.retry_button = QPushButton("重试")
-        self.retry_button.setProperty("role", "primary")
-        self.retry_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.retry_button.clicked.connect(self._retry)
-        row.addWidget(self.retry_button)
+        self.retry_button = self._button("重试", self._retry, "primary")
+        self.error_settings = self._button("查看设置", self._open_setup)
+        self.cache_button = self._button("查看上次结果", lambda: self._cache_action())
+        self.previous_button = self._button("返回结果", self._resume_dashboard)
+        for button in (self.retry_button, self.error_settings, self.cache_button, self.previous_button):
+            row.addWidget(button)
         row.addStretch(1)
-        inner.addLayout(row)
-        wrap = QHBoxLayout()
-        wrap.addStretch(1)
-        wrap.addWidget(card)
-        wrap.addStretch(1)
-        layout.addLayout(wrap)
-        layout.addStretch(1)
+        row.addWidget(self._button("返回主页", self._show_home))
+        body.addLayout(row)
+        layout.addWidget(card, 0, Qt.AlignmentFlag.AlignCenter)
         return page
 
     def _build_dashboard_page(self) -> QWidget:
@@ -512,10 +540,11 @@ class MainWindow(QMainWindow):
         content = QWidget()
         content.setObjectName("pageRoot")
         self.dash_layout = QVBoxLayout(content)
-        self.dash_layout.setContentsMargins(40, 18, 40, 24)
+        self.dash_layout.setContentsMargins(28, 16, 28, 24)
         self.dash_layout.setSpacing(14)
         scroll.setWidget(content)
         self.dash_scroll = scroll
+        scroll.verticalScrollBar().valueChanged.connect(self._sync_nav)
         return scroll
 
     # ------------------------------------------------------------------ helpers
@@ -529,254 +558,492 @@ class MainWindow(QMainWindow):
             elif item.layout() is not None:
                 MainWindow._clear_layout(item.layout())
 
+    def _page_changed(self) -> None:
+        self.close_button.setVisible(self.stack.currentWidget() is not self.home_page)
+        self.nav.setVisible(self.stack.currentWidget() is self.dashboard_page)
+
+    def _back(self) -> None:
+        if self.stack.currentWidget() is self.home_page:
+            self._set_home_hint("")
+            self.user_input.setFocus()
+        elif self.stack.currentWidget() is self.loading_page and self.live.search.hasFocus():
+            if self.live.search.text():
+                self.live.search.clear()
+            else:
+                self.live.table.setFocus()
+        elif self.stack.currentWidget() is self.dashboard_page and self.map_search.hasFocus():
+            if self.map_search.text():
+                self.map_search.clear()
+            else:
+                self.top_table.setFocus()
+        elif (self.stack.currentWidget() is self.dashboard_page and self.comparison is not None
+              and self.comparison.isVisible() and self.comparison.kind == "player"):
+            self.comparison.select("peers")
+        elif self.stack.currentWidget() is self.error_page and self.data is not None:
+            self._resume_dashboard()
+        else:
+            self._show_home()
+
     def _show_home(self) -> None:
-        self._stop_poll()
-        self.close_button.setVisible(False)
+        self._remember_scroll()
+        self._active_task = None
+        if self.stack.currentWidget() is not self.home_page:
+            self._set_home_hint("")
         self.stack.setCurrentWidget(self.home_page)
+        self._page_changed()
+        self._update_activity()
         self.user_input.setFocus()
+        self.user_input.selectAll()
 
-    def _show_loading(self, title: str, message: str = "准备中", progress: float = 0.0) -> None:
-        self._loading_title_raw = title
-        self._loading_msg_raw = message
-        self.loading_title.setText(t_dynamic(title))
-        self.loading_msg.setText(t_dynamic(message))
-        self.progress.setValue(int(max(0, min(100, progress * 100))))
-        self.close_button.setVisible(False)
+    def _resume_dashboard(self) -> None:
+        if self.data is None:
+            return
+        self._active_task = None
+        if self._dashboard_dirty:
+            self._render_dashboard_guarded(self.data, keep_scroll=True)
+        else:
+            self.stack.setCurrentWidget(self.dashboard_page)
+            self._restore_scroll()
+
+    def _set_home_hint(self, message: str, action=None) -> None:
+        self._home_hint = message
+        self._home_action = action
+        configured = self.api.api_configured
+        default = (
+            "已绑定 osu! API，可直接搜索玩家。" if configured
+            else "在线搜索需要绑定 osu! API。本地分析和演示可直接使用。"
+        )
+        self.home_status.setText(tr(message or default))
+        self.home_status.setProperty("role", "setupError" if message else "muted")
+        self.home_status.style().unpolish(self.home_status)
+        self.home_status.style().polish(self.home_status)
+        self.setup_link.setVisible(not configured)
+        self.setup_link.setText(tr("绑定并继续") if action else tr("绑定 API"))
+
+    def _update_activity(self) -> None:
+        # Keep existing buttons while polling so keyboard focus survives each tick.
+        entries = {}
+        for key, task in reversed(self._jobs.items()):
+            if task.finished:
+                state = tr("查看结果") if task.job["status"] == "done" else tr("查看错误")
+            else:
+                state = tr("查看进度") + "  " + task.elapsed
+            subject = task.subject or tr("本地成绩")
+            entries[key] = (f"{subject}   ·   {state}", lambda _, k=key: self._open_task(self._jobs[k]))
+        if self.data is not None:
+            caption = tr("继续查看 {user}", user=self.current_user)
+            entries["previous"] = (caption, self._resume_dashboard)
+        if list(entries) != list(self.activity_buttons):
+            self._clear_layout(self.activity_layout)
+            self.activity_buttons = {}
+            for key, (_, action) in entries.items():
+                button = self._button("", action, "activity")
+                button.setFixedHeight(36)
+                self.activity_layout.addWidget(button)
+                self.activity_buttons[key] = button
+        for key, (caption, _) in entries.items():
+            self.activity_buttons[key].setText(caption.replace("&", "&&"))
+        self.activity.setFixedHeight(40 * min(3, len(entries)))
+        self.activity.setVisible(bool(entries))
+
+    def _show_progress(self, task: AnalysisTask) -> None:
+        self._remember_scroll()
+        new_task = self.live.task is not task
         self.stack.setCurrentWidget(self.loading_page)
+        self.live.refresh(task)
+        visible = not self.live.isHidden()
+        self.loading_hint.setVisible(not visible)
+        self.loading_spacer.setVisible(not visible)
+        self.loading_bottom.setVisible(not visible)
+        self.loading_card.setMaximumWidth(16777215 if visible else 660)
+        if new_task:
+            enter(self.loading_card)
+        title = tr(task.title)
+        if task.subject:
+            title += "  " + task.subject
+        self.loading_title.setText(tr("正在更新分析") if visible else title)
+        self.loading_msg.setText(t_dynamic(task.job.get("message") or "排队中"))
+        pct = int(max(0, min(100, float(task.job.get("progress") or 0) * 100)))
+        busy = pct == 0
+        self.progress.setRange(0, 0 if busy else 100)
+        if not busy:
+            self.progress.setValue(pct)
+        self.elapsed_label.setText(task.elapsed if busy else f"{pct}%   ·   {task.elapsed}")
 
-    def _show_error(self, message: str) -> None:
-        self._stop_poll()
+    def _toggle_error_details(self, visible: bool) -> None:
+        self.error_detail_box.setVisible(visible)
+        self.details_toggle.setText(tr("收起") if visible else tr("错误详情"))
+
+    def _show_error(self, message: str, *, retry=None, settings=False, cache=None, details="") -> None:
+        self._remember_scroll()
+        self._active_task = None
         self._error_source = str(message)
-        self.close_button.setVisible(False)
+        self._error_details = details
+        self._retry_action = retry
+        self._error_settings = settings
+        self._cache_action = cache
+        if not details and (len(message) > 220 or "\n" in message):
+            details = message
+            message = "请展开错误详情，检查数据后重试。"
         self.error_label.setText(t_dynamic(message))
+        self.error_detail_box.setPlainText(details)
+        self.details_toggle.setVisible(bool(details))
+        self.details_toggle.setChecked(False)
+        self._toggle_error_details(False)
+        self.retry_button.setVisible(retry is not None)
+        self.error_settings.setVisible(bool(settings))
+        self.cache_button.setVisible(cache is not None)
+        self.previous_button.setVisible(self.data is not None and cache is None)
         self.stack.setCurrentWidget(self.error_page)
+        if retry:
+            self.retry_button.setFocus()
 
     def _retry(self) -> None:
-        action = self._retry_action
-        if action is not None:
-            action()
+        if self._retry_action:
+            self._retry_action()
 
     def _update_meta(self) -> None:
         meta = self.api.meta()
-        self._meta = meta
-        api_state = tr("API 已配置") if meta.get("api_configured") else tr("API 未配置")
-        self.meta_label.setText(
-            tr(
-                "算法 {epoch} · 限流 {rate}/min · {state}",
-                epoch=meta.get("algorithm_epoch", "—"),
-                rate=meta.get("rate_limit_per_minute", "—"),
-                state=api_state,
-            )
-        )
+        self.demo_button.setVisible(meta.get("demo_available", True))
+        self._set_home_hint(self._home_hint, self._home_action)
 
     def _refresh_local_players(self) -> None:
         try:
             self.local_players = self.api.local_players() or []
         except Exception:  # noqa: BLE001
             self.local_players = []
-        if self.local_players and self.local_player is None:
-            self.local_player = self.local_players[0].get("id")
+        ids = {str(item.get("id")) for item in self.local_players}
+        if str(self.local_player) not in ids:
+            self.local_player = self.local_players[0].get("id") if self.local_players else None
 
     def _open_setup(self) -> None:
-        dialog = SetupDialog(self, self.api, on_changed=self._on_setup_changed)
-        self._setup_dialog = dialog
-        dialog.finished.connect(lambda _: self._on_setup_changed())
+        resume = self._home_action if self.stack.currentWidget() is self.home_page else None
+        local_task = self._jobs.get("local")
+        dialog = SetupDialog(
+            self, self.api,
+            local_first=self.stack.currentWidget() is self.error_page and self._error_settings == "local",
+            local_busy=bool(local_task and (not local_task.finished or local_task.job["status"] == "disconnected")),
+        )
+        previous_language = getattr(self.api.settings, "language", current_language())
         dialog.exec()
-
-    def _on_setup_changed(self) -> None:
+        dialog.deleteLater()
+        if self.api.api_configured:
+            self._set_home_hint("")
         self._update_meta()
-        self._refresh_local_players()
+        if self.stack.currentWidget() is self.home_page:
+            self.user_input.setFocus()
+            if resume and self.api.api_configured:
+                resume()
+        if previous_language != self.api.settings.language:
+            QTimer.singleShot(0, self, self._rebuild_for_preferences)
 
-    def _maybe_first_run_setup(self) -> None:
-        try:
-            status = self.api.setup_status()
-        except Exception:  # noqa: BLE001
-            return
-        if not status.get("api_configured") and not status.get("onboarded"):
-            self._first_setup_pending = True
-            self._open_setup()
-
-    # ------------------------------------------------------------------ job poll
-    def _start_job(self, job_id: str, title: str, on_done, retry) -> None:
-        self._stop_poll()
-        self._job_id = job_id
-        self._after_job = on_done
-        self._retry_action = retry
-        self._show_loading(title, "排队中", 0.0)
-        timer = QTimer(self)
-        timer.setInterval(450)
-        timer.timeout.connect(self._poll_job)
-        self._poll_timer = timer
-        timer.start()
+    # ------------------------------------------------------------------ jobs
+    def _start_job(self, task: AnalysisTask) -> None:
+        self._jobs[task.key] = task
+        self._open_task(task)
+        self._poll_timer.start()
         self._poll_job()
 
-    def _stop_poll(self) -> None:
-        if self._poll_timer is not None:
-            self._poll_timer.stop()
-            self._poll_timer.deleteLater()
-            self._poll_timer = None
-        self._job_id = None
+    def _open_task(self, task: AnalysisTask) -> None:
+        if not task.finished:
+            self._active_task = task
+            self._show_progress(task)
+            return
+        self._active_task = None
+        if task.job["status"] == "disconnected":
+            self._show_error(
+                "暂时无法读取进度。重试会重新连接已有任务。",
+                retry=partial(self._resume_poll, task),
+            )
+            return
+        self._jobs.pop(task.key, None)
+        if task.job["status"] == "done":
+            try:
+                query = task.live_query
+                typing = self.live.task is task and self.live.search.hasFocus()
+                anchor = task.live_anchor
+                self._render_dashboard_guarded(task.load(task.job))
+                if query or task.live_scroll or typing:
+                    self.map_search.setText(query)
+
+                    def return_to_score():
+                        if self.stack.currentWidget() is not self.dashboard_page:
+                            return
+                        self._jump("top")
+                        if typing:
+                            self.map_search.setFocus()
+                        for row in range(self.top_table.rowCount()):
+                            item = self.top_table.item(row, 0)
+                            if anchor and item.data(ROLE) == anchor and not self.top_table.isRowHidden(row):
+                                self.top_table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtTop)
+                                break
+
+                    QTimer.singleShot(0, self.top_table, return_to_score)
+                return
+            except Exception as exc:
+                retry = task.retry if task.key == "local" else partial(self._open_task, task)
+                self._show_error(str(exc), retry=retry, settings="local" if task.key == "local" else False)
+        else:
+            error = task.job.get("error") or "任务失败"
+            hint = task.job.get("message") if task.key == "local" else None
+            if hint == "失败":
+                hint = None
+            self._show_error(
+                hint or error, details=error if hint else "", retry=task.retry,
+                settings="local" if task.key == "local" else task.key != "demo", cache=task.cache,
+            )
+
+    def _resume_poll(self, task: AnalysisTask) -> None:
+        task.job = {}
+        task.poll_failures = 0
+        self._start_job(task)
 
     def _poll_job(self) -> None:
-        if not self._job_id:
-            return
-        try:
-            job = self.api.job(self._job_id)
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
-            return
-        if not job:
-            self._show_error("任务不存在")
-            return
-        status = job.get("status")
-        self.progress.setValue(int(max(0, min(100, float(job.get("progress") or 0) * 100))))
-        if job.get("message"):
-            self._loading_msg_raw = str(job["message"])
-            self.loading_msg.setText(t_dynamic(job["message"]))
-        if status == "done":
-            self._stop_poll()
-            callback = self._after_job
-            self._after_job = None
-            if callback is not None:
-                try:
-                    callback()
-                except Exception as exc:  # noqa: BLE001
-                    self._show_error(str(exc))
-        elif status == "failed":
-            self._stop_poll()
-            self._show_error(str(job.get("error") or "任务失败"))
+        for task in list(self._jobs.values()):
+            if task.finished:
+                continue
+            try:
+                job = self.api.job(task.job_id)
+                task.job = dict(job) if job else {"status": "failed", "error": "任务不存在"}
+                task.poll_failures = 0
+            except Exception:  # noqa: BLE001 - resume polling without a second submission
+                task.poll_failures += 1
+                task.job["message"] = "暂时无法读取进度，正在重连…"
+                if task.poll_failures >= 3:
+                    task.job["status"] = "disconnected"
+            if self._active_task is task:
+                self._open_task(task)
+        if not any(not task.finished for task in self._jobs.values()):
+            self._poll_timer.stop()
+        if self.stack.currentWidget() is self.home_page:
+            self._update_activity()
 
     # ------------------------------------------------------------------ actions
     def _search(self) -> None:
-        username = self.user_input.text().strip().lstrip("@").strip()
+        username = player_name(self.user_input.text())
         if not username:
-            self._show_error("请输入 osu! 用户名")
+            self._set_home_hint("请输入用户名、数字 ID 或 osu! 玩家主页链接。")
+            self.user_input.setFocus()
+            self.user_input.selectAll()
             return
         self._analyze_api(username)
 
     def _analyze_api(self, username: str) -> None:
+        self._set_home_hint("")
         is_demo = username.lower() in {"demo", "demo_player"}
-        if not is_demo and not self.api.api_configured:
-            self._show_error("未配置 osu! API 凭据：点右上角「设置」绑定 API，或先分析本地成绩。")
+        key = "demo" if is_demo else "api:" + username.casefold()
+        if key in self._jobs:
+            self._open_task(self._jobs[key])
             return
-
-        def retry() -> None:
-            self._analyze_api(username)
+        retry = partial(self._analyze_api, username)
+        if not is_demo and not self.api.api_configured:
+            self._show_home()
+            self._set_home_hint("搜索这位玩家需要先绑定 osu! API。", retry)
+            self.setup_link.setFocus()
+            return
 
         try:
             started = self.api.start_analysis(username, demo=is_demo, refresh=True)
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
+        except Exception as exc:
+            self._show_error(str(exc), retry=retry, settings=not is_demo)
             return
 
-        def done() -> None:
-            payload = self.api.player_payload(username)
-            self._render_dashboard(payload)
+        def load(job: dict) -> dict:
+            # The resolved ID also handles renamed players / profile aliases.
+            return self.api.player_payload("demo_player" if is_demo else str(job.get("user_id") or username))
 
-        self._start_job(started["job_id"], "正在分析玩家…", done, retry)
+        self._start_job(AnalysisTask(
+            started["job_id"], key, "正在分析玩家…", username, load, retry,
+        ))
 
     def _analyze_local(self) -> None:
+        self._set_home_hint("")
         self._refresh_local_players()
-        self.local_mode = "official"
+        self._load_local(self.local_mode, self.local_player)
 
-        # Repeated visits load the cached official/all JSON instantly.  Only a
-        # new lazer Realm / stable scores.db (or the ↻ refresh button) triggers
-        # the slow import.
-        cached = self._cached_local_payload()
-        if cached is not None:
-            self._render_dashboard_guarded(cached)
+    def _load_local(self, mode: str, player_id, *, force: bool = False) -> None:
+        if "local" in self._jobs:
+            self._open_task(self._jobs["local"])
             return
-
-        def retry() -> None:
-            self._analyze_local()
-
+        retry = partial(self._load_local, mode, player_id, force=force)
+        player = str(player_id) if player_id is not None else None
         try:
-            if self.local_players:
-                player_id = self.local_player or self.local_players[0].get("id")
-                started = self.api.start_local_import(int(player_id))
-                title = "正在合并本地成绩…"
-            else:
-                started = self.api.start_local_import(None)
-                title = "正在扫描本地成绩（lazer + stable）…"
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
+            plan = self.api.local_plan(mode, player)
+            if not force and plan["fresh"]:
+                self._read_local(mode, player)
+                return
+            cache = partial(self._read_local, mode, player) if plan["cached"] else None
+            if plan["problem"]:
+                message = (
+                    "未找到 client.realm。请在设置里选择 lazer 数据目录，或先登录 osu!lazer 并游玩。"
+                    if plan["problem"] == "missing_realm" else
+                    "未找到官方 pp 引擎。请使用完整桌面包，或先构建 osu-pp-bridge。"
+                )
+                self._show_error(
+                    message, retry=retry, settings="local",
+                    cache=cache,
+                )
+                return
+            if plan.get("rescan"):
+                player = None
+            started = self.api.start_local_import(int(player) if player else None, mode)
+        except Exception as exc:
+            self._show_error(str(exc), retry=retry, settings="local")
             return
 
-        def done() -> None:
+        def load(job: dict) -> dict:
             self._refresh_local_players()
             if not self.local_players:
-                self._show_error("没有找到本地 lazer 玩家：请确认已登录过 osu!lazer。")
-                return
-            player_id = self.local_player or self.local_players[0].get("id")
-            self.local_player = player_id
-            payload = self.api.local_payload(self.local_mode, str(player_id))
-            self._render_dashboard(payload)
+                raise ValueError(tr("没有找到本地 lazer 玩家：请确认已登录过 osu!lazer。"))
+            return self.api.local_payload(mode, player or str(self.local_player))
 
-        self._start_job(started["job_id"], title, done, retry)
+        title = "正在重算本地成绩…" if player else "正在扫描本地成绩（lazer + stable）…"
+        subject = next(
+            (p.get("username", "") for p in self.local_players if str(p.get("id")) == player), ""
+        )
+        self._start_job(AnalysisTask(started["job_id"], "local", title, subject, load, retry, cache=cache))
 
     def _refresh_current(self) -> None:
         if self.current_kind == "local":
-            self._recompute_local()
+            self._load_local(self.local_mode, self.local_player, force=True)
         elif self.current_user:
             self._analyze_api(self.current_user)
 
-    def _recompute_local(self) -> None:
-        player_id = self.local_player
-        if player_id is None:
-            self._analyze_local()
-            return
-        mode = self.local_mode
-
-        def retry() -> None:
-            self._recompute_local()
-
+    def _read_local(self, mode: str, player) -> None:
         try:
-            started = self.api.start_local_import(int(player_id))
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
+            payload = self.api.local_payload(mode, str(player) if player is not None else None)
+        except Exception as exc:
+            if self.current_kind == "local" and self.data is not None and not self._dashboard_dirty:
+                self.player_combo.setCurrentIndex(self.player_combo.findData(self.local_player))
+                self.mode_group.buttons()[int(self.local_mode == "all")].setChecked(True)
+            self._show_error(
+                str(exc), retry=partial(self._load_local, mode, player, force=True), settings="local",
+            )
             return
-
-        def done() -> None:
-            payload = self.api.local_payload(mode, str(player_id))
-            self._render_dashboard(payload)
-
-        self._start_job(started["job_id"], "正在重算本地成绩…", done, retry)
+        self._render_dashboard_guarded(payload)
 
     def _switch_local_mode(self, mode: str) -> None:
-        if mode == self.local_mode:
-            return
-        self.local_mode = mode
-        if self.local_player is None:
-            return
-        try:
-            payload = self.api.local_payload(mode, str(self.local_player))
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
-            return
-        self._render_dashboard_guarded(payload)
+        if mode != self.local_mode:
+            self._read_local(mode, self.local_player)
 
     def _switch_local_player(self, index: int) -> None:
-        if index < 0 or index >= len(self.local_players):
-            return
-        player_id = self.local_players[index].get("id")
-        self.local_player = player_id
-        try:
-            payload = self.api.local_payload(self.local_mode, str(player_id))
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
-            return
-        self._render_dashboard_guarded(payload)
-
-    def _refresh_filtered_data(self, *, keep_scroll: bool = False) -> None:
-        if self.current_kind == "local":
-            payload = self.api.local_payload(self.local_mode, str(self.local_player))
-        else:
-            payload = self.api.player_payload(self.current_user)
-        self._render_dashboard_guarded(payload, keep_scroll=keep_scroll)
+        if 0 <= index < self.player_combo.count():
+            player_id = self.player_combo.itemData(index)
+            if player_id is None:
+                self.player_combo.setCurrentIndex(self.player_combo.findData(self.local_player))
+                self._load_local(self.local_mode, None, force=True)
+            elif str(player_id) != str(self.local_player):
+                self._read_local(self.local_mode, player_id)
 
     # ------------------------------------------------------------------ dashboard
+    def _remember_scroll(self) -> None:
+        if self.stack.currentWidget() is self.dashboard_page and self._sections_ready:
+            self._saved_scroll = (
+                self.dash_scroll.verticalScrollBar().value(),
+                self.top_table.verticalScrollBar().value(),
+                self.top_table.horizontalScrollBar().value(),
+            )
+
+    def _restore_scroll(self) -> None:
+        top, row, column = self._saved_scroll
+
+        def restore() -> None:
+            self.top_table.verticalScrollBar().setValue(row)
+            self.top_table.horizontalScrollBar().setValue(column)
+            self.dash_scroll.verticalScrollBar().setValue(top)
+            self._sync_nav()
+
+        QTimer.singleShot(0, self.top_table, restore)
+
+    def _add_section(self, name: str, card: QWidget) -> None:
+        self._sections[name] = card
+        self.dash_layout.addWidget(card)
+
+    def _nav_menu(self):
+        menu = QMenu(self)
+        for key in self._extra_nav:
+            menu.addAction(self.nav_buttons[key].text(), partial(self._jump, key))
+        menu.exec(self.nav_more.mapToGlobal(self.nav_more.rect().bottomLeft()))
+        menu.deleteLater()
+        self._sync_nav()
+
+    def _fit_nav(self):
+        # Measure translated labels and keep important destinations within reach.
+        controls = (self.brand_button, self.theme_button, self.language_button,
+                    self.settings_button, self.close_button, self.filter_button)
+        budget = self.width() - sum(w.sizeHint().width() for w in controls) - 126
+        available = [
+            key for key in self.nav_buttons
+            if key in self._sections or (key == "filter" and self.filter_result is not None)
+        ]
+        used = sum(self.nav_buttons[key].sizeHint().width()+4 for key in available)
+        self._extra_nav = []
+        if used > budget:
+            budget -= self.nav_more.sizeHint().width() + 4
+            for key in ("trend", "dist", "mods", "skills", "filter", "compare"):
+                if used <= budget:
+                    break
+                if key in available:
+                    used -= self.nav_buttons[key].sizeHint().width() + 4
+                    self._extra_nav.insert(0,key)
+        self.nav_more.setVisible(bool(self._extra_nav))
+        for key, button in self.nav_buttons.items():
+            button.setVisible(key in available and key not in self._extra_nav)
+
+    def _sync_nav(self) -> None:
+        if not self._sections_ready:
+            return
+        scroll = self.dash_scroll.verticalScrollBar()
+        current = "overview"
+        for key, card in self._sections.items():
+            if key == "trend":
+                continue
+            if card.y() <= scroll.value() + 24:
+                current = key
+        if current == "overview" and "trend" in self._sections and self._sections["trend"].y() <= scroll.value() + 24:
+            current = "trend"
+        if current in {"overview", "trend", "compare"} and self.filter_card and self.filter_card.y() <= scroll.value() + 24:
+            current = "filter"
+        if scroll.value() and scroll.value() == scroll.maximum():
+            current = "top"
+        for key, button in self.nav_buttons.items():
+            button.setChecked(key == current)
+        self.nav_more.setChecked(current in self._extra_nav)
+
+    def _jump(self, key: str) -> None:
+        if key == "filter":
+            self._show_filter_result()
+            self._sync_nav()
+            return
+        if key not in self._sections:
+            return
+        target = 0 if key == "overview" else self._sections[key].y() - 12
+        self.dash_scroll.verticalScrollBar().setValue(target)
+        self._sync_nav()
+
+    def _find_map(self) -> None:
+        if self.stack.currentWidget() is self.loading_page and not self.live.isHidden():
+            self.live.search.setFocus()
+            self.live.search.selectAll()
+        elif self.stack.currentWidget() is self.dashboard_page:
+            self._jump("top")
+            self.map_search.setFocus()
+            self.map_search.selectAll()
+
     def _render_dashboard(self, payload: dict, *, keep_scroll: bool = False) -> None:
-        scroll_value = self.dash_scroll.verticalScrollBar().value()
+        if keep_scroll:
+            self._remember_scroll()
+        else:
+            self._saved_scroll = (0, 0, 0)
+        # A filter belongs to a single analysis snapshot. Theme/language changes
+        # keep that object, every new result (including recompute) invalidates it.
+        self._release_dashboard(cancel=payload is not self.data)
+        if payload is not self.data:
+            self._profile_prefs = {}
+            self._reset_filter()
+            self._table_query = ""
+            self._sort_key, self._sort_dir = "pp", -1
+        self._dashboard_dirty = False
         self.data = payload
         meta = payload.get("meta") or {}
         self.current_kind = "local" if meta.get("local") else ("demo" if meta.get("demo") else "api")
@@ -786,32 +1053,34 @@ class MainWindow(QMainWindow):
             player_id = (meta.get("player") or {}).get("id")
             if player_id is not None:
                 self.local_player = player_id
-        self._top_holder = None
-        self.filter_card = None
         self._clear_layout(self.dash_layout)
 
         # 1) banners
-        if meta.get("demo"):
-            banner = QFrame()
-            banner.setObjectName("demoBanner")
-            layout = QHBoxLayout(banner)
-            layout.setContentsMargins(14, 8, 14, 8)
-            layout.addWidget(
-                label(
-                    "当前为演示数据：真实 .osu 谱面 + 合成成绩 + rosu-pp，不代表任何真实玩家。",
-                    role="warn",
-                    wrap=True,
-                )
-            )
-            self.dash_layout.addWidget(banner)
         if self.current_kind == "local":
             self.dash_layout.addWidget(self._build_local_banner(payload))
 
-        # 2) player card
-        self.dash_layout.addWidget(self._build_player_card(payload))
-
-        # 3) metrics
-        self.dash_layout.addWidget(self._build_metrics(payload))
+        self._add_section("overview", profile.hero(
+            payload, self.current_kind, self.art_cache, self._refresh_current))
+        summaries = QWidget()
+        summary_row = QHBoxLayout(summaries)
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(14)
+        self.trend_preview = profile.TrendPreview(payload, self.current_kind == "local", self._profile_prefs)
+        self.skill_summary = profile.SkillSummary(
+            payload.get("skills3"), lambda: self._jump("skills"))
+        summary_row.addWidget(self.trend_preview, 7)
+        summary_row.addWidget(self.skill_summary, 5)
+        self._add_section("trend", summaries)
+        self.comparison = ComparisonPanel(
+            self.api, payload, self.current_kind, self._profile_prefs,
+            self._open_setup)
+        self.dash_layout.addWidget(self.comparison)
+        if not self.comparison.isHidden():
+            self._sections["compare"] = self.comparison
+        if payload.get("top_plays"):
+            self.dash_layout.addWidget(profile.highlights(
+                payload["top_plays"], self.current_kind, self.art_cache,
+                self._select_highlight, lambda: self._jump("top")))
 
         # 4) filter result (hidden unless applied)
         if self.filter_result:
@@ -819,23 +1088,18 @@ class MainWindow(QMainWindow):
             self.dash_layout.addWidget(self.filter_card)
 
         # 5) skills
-        self.dash_layout.addWidget(self._build_skills_card(payload))
+        self._add_section("skills", self._build_skills_card(payload))
 
         # 6) mods + tags
-        self.dash_layout.addWidget(self._build_mods_card(payload))
+        self._add_section("mods", self._build_mods_card(payload))
         if payload.get("tag_frequencies"):
             self.dash_layout.addWidget(self._build_tags_card(payload))
 
-        # 7) charts
-        if self.current_kind == "local" and payload.get("monthly_pp"):
-            self.dash_layout.addWidget(self._build_monthly_card(payload))
-        # Local scores have no osu! profile rank history: no rank-trend card.
-        if self.current_kind != "local":
-            self.dash_layout.addWidget(self._build_trend_card(payload))
-        self.dash_layout.addWidget(self._build_dist_card(payload))
+        # 7) distributions
+        self._add_section("dist", self._build_dist_card(payload))
 
         # 8) top table
-        self.dash_layout.addWidget(self._build_top_table_card(payload))
+        self._add_section("top", self._build_top_table_card(payload))
 
         # 9) reconcile panel (API only, when mismatch > 0.1)
         if self.current_kind == "api":
@@ -849,16 +1113,12 @@ class MainWindow(QMainWindow):
             self.dash_layout.addWidget(self._build_warnings_card(warnings))
         self.dash_layout.addWidget(self._build_footnote(payload))
 
-        self.close_button.setVisible(True)
         self.stack.setCurrentWidget(self.dashboard_page)
-        widgets.localize_buttons(self)
+        widgets.localize_buttons(self.dash_scroll)
         self.dash_layout.addStretch(1)
-        QTimer.singleShot(
-            0,
-            lambda: self.dash_scroll.verticalScrollBar().setValue(
-                scroll_value if keep_scroll else 0
-            ),
-        )
+        self._sections_ready = True
+        self._update_filter_button()
+        self._restore_scroll()
 
     def _build_local_banner(self, payload: dict) -> QWidget:
         meta = payload.get("meta") or {}
@@ -869,7 +1129,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(10)
         layout.addWidget(label("本地成绩", role="localTitle"))
-        self.player_combo = QComboBox()
+        self.player_combo = QComboBox(frame)
         self.player_combo.setObjectName("localSelect")
         for player in self.local_players:
             stable = player.get("stable_scores") or 0
@@ -878,7 +1138,8 @@ class MainWindow(QMainWindow):
                 text += f" · stable {fmt_int(stable)}"
             text += ")"
             self.player_combo.addItem(text, player.get("id"))
-        # select current
+        self.player_combo.addItem(tr("重新扫描所有玩家…"), None)
+        self.player_combo.setAccessibleName(tr("本地玩家"))
         selected = -1
         for index in range(self.player_combo.count()):
             if str(self.player_combo.itemData(index)) == str(self.local_player):
@@ -886,8 +1147,9 @@ class MainWindow(QMainWindow):
                 break
         if selected >= 0:
             self.player_combo.setCurrentIndex(selected)
-        self.player_combo.setVisible(len(self.local_players) > 1)
-        self.player_combo.currentIndexChanged.connect(self._switch_local_player)
+        self.player_combo.setVisible(bool(self.local_players))
+        self.player_combo.setMaximumWidth(240)
+        self.player_combo.activated.connect(self._switch_local_player)
         layout.addWidget(self.player_combo)
 
         stable_info = meta.get("stable") or {}
@@ -896,15 +1158,12 @@ class MainWindow(QMainWindow):
         total_scores = int(meta.get("total_local_scores") or lazer_n + stable_n)
         scored_count = int(career.get("scored_count") or meta.get("score_count") or meta.get("pp_eligible") or 0)
         not_counted = max(0, total_scores - scored_count)
-        mode_label = tr("包含全部成绩") if self.local_mode == "all" else tr("仅官方计分")
         text = tr(
-            "lazer {lazer} + stable {stable} · 计分 {scored} · {not_counted} 不计 · {mode} · {engine}",
+            "lazer {lazer} + stable {stable} · 计分 {scored} · {not_counted} 不计",
             lazer=fmt_int(lazer_n),
             stable=fmt_int(stable_n),
             scored=fmt_int(scored_count),
             not_counted=fmt_int(not_counted),
-            mode=mode_label,
-            engine=meta.get("engine_version", ""),
         )
         self.banner_text = label(text, role="bannerText", wrap=True)
         layout.addWidget(self.banner_text, 1)
@@ -914,7 +1173,7 @@ class MainWindow(QMainWindow):
         mode_row = QHBoxLayout(mode_frame)
         mode_row.setContentsMargins(2, 2, 2, 2)
         mode_row.setSpacing(2)
-        self.mode_group = QButtonGroup(self)
+        self.mode_group = QButtonGroup(mode_frame)
         self.mode_group.setExclusive(True)
         for mode, caption in (("official", "仅官方计分"), ("all", "包含全部成绩")):
             button = QPushButton(caption)
@@ -928,246 +1187,31 @@ class MainWindow(QMainWindow):
         layout.addWidget(mode_frame)
         return frame
 
-    def _build_player_card(self, payload: dict) -> QWidget:
-        user = payload.get("user") or {}
-        career = payload.get("career") or {}
-        meta = payload.get("meta") or {}
-        is_local = self.current_kind == "local"
-        frame = QFrame()
-        frame.setObjectName("playerCard")
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.setSpacing(16)
+    def _select_highlight(self, position: int) -> None:
+        self._jump("top")
+        table = self.top_table
+        for idx in range(table.rowCount()):
+            item = table.item(idx, 0)
+            if item.position != position:
+                continue
+            if table.isRowHidden(idx):
+                self.map_search.clear()
+            table.setFocus()
+            table.setCurrentCell(idx, 0)
+            table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+            item.setBackground(QColor(theme.PINK))
+            item.setForeground(QColor("#1a1320"))
 
-        avatar = QLabel(str(user.get("username") or "?")[:2].upper())
-        avatar.setFixedSize(58, 58)
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        avatar.setStyleSheet(
-            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #ff66aa, stop:1 #ff4f96);"
-            "border-radius: 16px; color:#170a10; font-size:21px; font-weight:800;"
-        )
-        avatar_url = str(user.get("avatar_url") or "") if not is_local else ""
-        self._avatar_label = avatar
-        self._avatar_url = avatar_url
-        if avatar_url and not self._apply_cached_avatar(avatar, avatar_url):
-            self._request_avatar(avatar_url)
-        layout.addWidget(avatar)
+            def clear(item=item):
+                item.setData(Qt.ItemDataRole.BackgroundRole, None)
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
-        name_col = QVBoxLayout()
-        name_col.setSpacing(2)
-        name_row = QHBoxLayout()
-        name_row.setSpacing(8)
-        name_row.addWidget(label(str(user.get("username") or "—"), role="playerName"))
-        refresh = QPushButton("↻")
-        refresh.setProperty("role", "icon")
-        refresh.setToolTip("重新计算各项数据")
-        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh.clicked.connect(self._refresh_current)
-        name_row.addWidget(refresh)
-        name_row.addStretch(1)
-        name_col.addLayout(name_row)
-        if is_local:
-            rank_text = tr("本地成绩")
-        else:
-            rank_text = (
-                tr("全球 #{rank}", rank=fmt_int(user.get("global_rank")))
-                if user.get("global_rank")
-                else ""
-            )
-        country = f" · {user.get('country_code')}" if user.get("country_code") and not is_local else ""
-        sub = f"{rank_text}{country} · {fmt_int(user.get('play_count'))} plays"
-        name_col.addWidget(label(sub, role="playerSub"))
-        layout.addLayout(name_col)
-        layout.addStretch(1)
+            QTimer.singleShot(1700, table, clear)
+            break
 
-        filter_button = QPushButton("筛选模组")
-        filter_button.setProperty("role", "primarySmall")
-        filter_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        filter_button.clicked.connect(self._open_mod_filter)
-        layout.addWidget(filter_button)
-
-        pp_col = QVBoxLayout()
-        pp_col.setSpacing(0)
-        headline = (
-            career.get("pp_total_estimate") or career.get("pp_recomputed") or user.get("pp")
-            if is_local
-            else user.get("pp")
-        )
-        pp_value = label(fmt_pp(headline), role="ppValue")
-        pp_value.setAlignment(Qt.AlignmentFlag.AlignRight)
-        pp_col.addWidget(pp_value)
-        pp_label = label("performance points", role="ppLabel")
-        pp_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        pp_col.addWidget(pp_label)
-        layout.addLayout(pp_col)
-
-        delta = career.get("pp_delta_pct")
-        if is_local:
-            recon_text, recon_kind = tr("本地重算"), "default"
-        elif delta is None:
-            recon_text, recon_kind = tr("无法对账"), "warn"
-        elif abs(float(delta)) < 1.0:
-            recon_text, recon_kind = tr("官方 pp 已对齐"), "ok"
-        else:
-            recon_text, recon_kind = tr("对账偏差 Δ{delta}%", delta=f"{float(delta):.2f}"), "warn"
-        layout.addWidget(widgets.pill(recon_text, recon_kind, rounded=True))
-        return frame
-
-    # ------------------------------------------------------------------ avatars
-    @staticmethod
-    def _avatar_cache_path(url: str) -> Path:
-        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-        return ROOT / "data" / "avatars" / f"{digest}.img"
-
-    @staticmethod
-    def _rounded_avatar(source: QPixmap) -> QPixmap:
-        size, radius = 58, 16
-        scaled = source.scaled(
-            size,
-            size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        left = max(0, (scaled.width() - size) // 2)
-        top = max(0, (scaled.height() - size) // 2)
-        cropped = scaled.copy(left, top, size, size)
-        result = QPixmap(size, size)
-        result.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(result)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
-        painter.setClipPath(path)
-        painter.drawPixmap(0, 0, cropped)
-        painter.end()
-        return result
-
-    def _set_avatar_pixmap(self, label: QLabel, pixmap: QPixmap) -> None:
-        label.setText("")
-        label.setPixmap(self._rounded_avatar(pixmap))
-        label.setStyleSheet("background: transparent; border-radius: 16px;")
-
-    def _apply_cached_avatar(self, label: QLabel, url: str) -> bool:
-        path = self._avatar_cache_path(url)
-        if not path.exists():
-            return False
-        try:
-            data = path.read_bytes()
-        except OSError:
-            return False
-        pixmap = QPixmap()
-        if not pixmap.loadFromData(data):
-            return False
-        self._set_avatar_pixmap(label, pixmap)
-        return True
-
-    def _request_avatar(self, url: str) -> None:
-        if not url or url in self._avatar_pending or url in self._avatar_failed:
-            return
-        self._avatar_pending.add(url)
-        request = QNetworkRequest(QUrl(url))
-        request.setRawHeader(b"User-Agent", b"osu-insight/0.2")
-        if hasattr(request, "setTransferTimeout"):
-            request.setTransferTimeout(15000)
-        reply = self._network.get(request)
-        reply.finished.connect(lambda u=url, r=reply: self._on_avatar_reply(u, r))
-
-    def _on_avatar_reply(self, url: str, reply: QNetworkReply) -> None:
-        self._avatar_pending.discard(url)
-        try:
-            if reply.error() != QNetworkReply.NetworkError.NoError:
-                self._avatar_failed.add(url)
-                return
-            data = bytes(reply.readAll())
-            pixmap = QPixmap()
-            if not pixmap.loadFromData(data):
-                self._avatar_failed.add(url)
-                return
-            try:
-                path = self._avatar_cache_path(url)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-            except OSError:
-                pass
-            if url == self._avatar_url and self._avatar_label is not None:
-                try:
-                    self._set_avatar_pixmap(self._avatar_label, pixmap)
-                except RuntimeError:
-                    # The dashboard may have been rebuilt while the avatar was
-                    # downloading; the new card will use the cached file.
-                    pass
-        finally:
-            reply.deleteLater()
-
-    def _build_metrics(self, payload: dict) -> QWidget:
-        career = payload.get("career") or {}
-        is_local = self.current_kind == "local"
-        accuracy = career.get("accuracy")
-        items: list[tuple[str, str, str]] = [
-            (
-                "全球排名",
-                f"#{fmt_int(career.get('global_rank'))}" if career.get("global_rank") else "—",
-                tr("国家 #{rank}", rank=fmt_int(career.get("country_rank")))
-                if career.get("country_rank")
-                else "",
-            ),
-            (
-                "准确率",
-                f"{float(accuracy):.2f}%" if accuracy is not None else "—",
-                "每图最佳成绩按 0.95^i 加权平均（与官方总准确率同口径）"
-                if is_local
-                else "资料页 hit_accuracy（官方口径）",
-            ),
-            (
-                "游玩次数",
-                fmt_int(career.get("play_count_total", career.get("play_count"))),
-                tr(
-                    "计分成绩 {n} 条",
-                    n=fmt_int(career.get("scored_count", career.get("score_count"))),
-                ),
-            ),
-            (
-                "最高单曲 pp",
-                fmt_pp(career.get("top_play_pp")),
-                tr("Top20 平均 {sr}★", sr=career.get("avg_top_sr", "—")),
-            ),
-            ("表现分", fmt_pp(career.get("pp_total_estimate")), ""),
-            (
-                "最高 SR",
-                f"{career.get('max_sr')}★" if career.get("max_sr") else "—",
-                tr("有效成绩 {n} 条", n=fmt_int(career.get("score_count"))),
-            ),
-        ]
-        if career.get("global_rank") is None:
-            items.pop(0)
-
-        bonus_source = career.get("bonus_source")
-        if bonus_source == "derived":
-            bonus_note = tr(
-                "bonus {bonus}（N≈{n}，按官方总分反推）",
-                bonus=fmt_pp(career.get("bonus_pp")),
-                n=fmt_int(career.get("bonus_n")),
-            )
-        else:
-            bonus_note = tr(
-                "bonus {bonus}（N={n}）",
-                bonus=fmt_pp(career.get("bonus_pp")),
-                n=fmt_int(career.get("bonus_n")),
-            )
-        breakdown = (
-            f"{fmt_pp(career.get('pp_recomputed'))} + {bonus_note} = {fmt_pp(career.get('pp_total_estimate'))}"
-        )
-        pp_index = 3 if career.get("global_rank") is None else 4
-        items[pp_index] = ("表现分", fmt_pp(career.get("pp_total_estimate")), breakdown)
-
-        wrap = QWidget()
-        grid = QGridLayout(wrap)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        for index, (title, value, sub) in enumerate(items):
-            grid.addWidget(widgets.metric_card(title, value, sub), 0, index)
-            grid.setColumnStretch(index, 1)
-        return wrap
+    def closeEvent(self, event) -> None:
+        self._release_dashboard(cancel=True)
+        super().closeEvent(event)
 
     def _prepare_skills3(self, payload: dict, skills3: dict) -> dict:
         """Normalise legacy cached payloads; the radar keeps pure 3-axis pp."""
@@ -1198,66 +1242,61 @@ class MainWindow(QMainWindow):
 
     def _build_skills_card(self, payload: dict) -> QWidget:
         frame, body = widgets.card("三维技能模型")
-        skills3 = payload.get("skills3")
-        if skills3:
-            skills3 = self._prepare_skills3(payload, skills3)
-        row = QHBoxLayout()
-        row.setSpacing(20)
-        radar = widgets.RadarChart()
-        radar.set_data(skills3)
-        row.addWidget(radar)
-
-        side = QVBoxLayout()
-        side.setSpacing(10)
-        if skills3:
-            shares = skills3.get("shares") or {}
-            pp = skills3.get("pp") or {}
-            for axis in ("aim", "speed", "reading"):
-                share = float(shares.get(axis) or 0)
-                axis_row = QFrame()
-                axis_row.setObjectName("skillRow")
-                axis_layout = QHBoxLayout(axis_row)
-                axis_layout.setContentsMargins(12, 7, 12, 7)
-                axis_layout.addWidget(label(axis.upper(), role="skillAxis"))
-                axis_layout.addWidget(label(f"· {fmt_pp(pp.get(axis))} pp", role="muted"))
-                axis_layout.addStretch(1)
-                percent = label(f"{share * 100:.0f}%", role="skillPct")
-                axis_layout.addWidget(percent)
-                side.addWidget(axis_row)
-            for extra_label, extra_key in (("ACC PP", "accuracy_pp"), ("BONUS", "bonus_pp")):
-                extra_row = QFrame()
-                extra_row.setObjectName("skillRow")
-                extra_layout = QHBoxLayout(extra_row)
-                extra_layout.setContentsMargins(12, 7, 12, 7)
-                extra_layout.addWidget(label(extra_label, role="skillAxis"))
-                extra_layout.addWidget(
-                    label(f"· {fmt_pp(skills3.get(extra_key))} pp", role="muted")
-                )
-                extra_layout.addStretch(1)
-                side.addWidget(extra_row)
-            deltas = []
-            for axis in ("aim", "speed", "reading"):
-                value = round((float(shares.get(axis) or 0) - 1 / 3) * 100)
-                deltas.append(f"{axis.upper()} {value:+d}")
-            note = tr(
-                "Top200 {n} 条 · 0.95^i 加权 · 相对中心 {deltas}（百分点） · 偏向 {dominant}",
-                n=skills3.get("sample", "—"),
-                deltas=" / ".join(deltas),
-                dominant=str(skills3.get("dominant", "")).upper(),
-            )
-            note += tr(" · AIM / SPEED / READING 为纯三轴分量；ACC PP 与 BONUS 单列，不计入三元图")
-            note += tr(" · 官方总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12 + bonus，单项相加不等于总 pp")
+        career = payload.get("career") or {}
+        raw = payload.get("skills3")
+        if raw:
+            skills = self._prepare_skills3(payload, raw)
+            row = QHBoxLayout()
+            row.setSpacing(26)
+            chart = widgets.RadarChart()
+            chart.set_data(skills)
+            chart.setFixedSize(246, 204)
+            row.addWidget(chart)
+            axes = QGridLayout()
+            axes.setHorizontalSpacing(18)
+            axes.setColumnStretch(0, 1)
+            axes.setVerticalSpacing(10)
+            for i, (axis, color) in enumerate(profile.colors().items()):
+                name = label(profile.AXIS_LABELS[axis], role="skillAxis")
+                name.setStyleSheet(f"color:{color}")
+                axes.addWidget(name, i, 0)
+                value = (skills.get("shares") or {}).get(axis, 0)
+                axes.addWidget(label(f"{value*100:.2f}%", role="numeric"), i, 1)
+                amount = fmt_pp((skills.get("pp") or {}).get(axis))
+                axes.addWidget(label(amount + " pp", role="legend"), i, 2, Qt.AlignmentFlag.AlignRight)
+            row.addLayout(axes, 4)
+            totals = QGridLayout()
+            totals.setHorizontalSpacing(10)
+            totals.setColumnStretch(0, 1)
+            for i, (key, val) in enumerate((
+                ("加权成绩", career.get("pp_recomputed")),
+                ("ACC PP", skills.get("accuracy_pp")),
+                ("Bonus", skills.get("bonus_pp")),
+                ("重算 pp", career.get("pp_total_estimate")),
+            )):
+                totals.addWidget(label(key, role="legend"), i, 0)
+                amount = label(fmt_pp(val) + " pp", role="skillPct")
+                if i == 3:
+                    amount.setStyleSheet(f"color:{theme.ACCENT}; font-size:18px; font-weight:700")
+                totals.addWidget(amount, i, 1, Qt.AlignmentFlag.AlignRight)
+            row.addLayout(totals, 3)
+            body.addLayout(row)
+            body.addWidget(label(tr("按 {n} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。",
+                                    n=skills.get("sample", 0)), role="muted", wrap=True))
         else:
-            side.addWidget(label("三维分量数据不可用（缺少 pp 分量）。", role="muted", wrap=True))
-            note = (
-                "按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），以 0.95^i 加权后归一化；"
-                "中心点偏移表示倾向，不是百分位。三元图仅含 AIM / SPEED / READING 三项；"
-                "ACC PP 与 BONUS 单列显示。"
-            )
-        side.addWidget(label(note, role="tiny", wrap=True))
-        side.addStretch(1)
-        row.addLayout(side, 1)
-        body.addLayout(row)
+            body.addWidget(label("三维分量数据不可用（缺少 pp 分量）。", role="muted"))
+        extra = QHBoxLayout()
+        for title, text in (
+            ("游玩次数", fmt_int(career.get("play_count_total") or career.get("play_count"))),
+            ("最高单曲 pp", fmt_pp(career.get("top_play_pp"))),
+            ("最高 SR", str(career.get("max_sr") or "—") + "★"),
+            ("Top 20 平均 SR", str(career.get("avg_top_sr") or "—") + "★"),
+        ):
+            extra.addWidget(label(title, role="muted"))
+            extra.addWidget(label(text, role="skillPct"))
+            extra.addStretch()
+        body.addSpacing(7)
+        body.addLayout(extra)
         return frame
 
     def _build_mods_card(self, payload: dict) -> QWidget:
@@ -1298,16 +1337,17 @@ class MainWindow(QMainWindow):
             panel = QVBoxLayout()
             panel.setSpacing(4)
             panel.addWidget(label(title, role="panelLabel"))
-            bars = widgets.BarList()
+            bars = widgets.BarList(mods=True)
             bars.set_rows(rows)
             panel.addWidget(bars)
+            panel.addStretch(1)
             panel.addWidget(label(note, role="tiny", wrap=True))
             row.addLayout(panel, 1)
         body.addLayout(row)
         return frame
 
     def _build_tags_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("Top 200 tags")
+        frame, body = widgets.card("Top 200 谱面标签")
         total = int(payload.get("tag_total") or 0)
         tagged = int(payload.get("tag_sample") or 0)
         base = int(payload.get("tag_base") or total or 0)
@@ -1325,64 +1365,10 @@ class MainWindow(QMainWindow):
         body.addWidget(
             label(
                 tr(
-                    "Top200 {total} 张图 · 含 related_tags {tagged} 张；占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。",
+                    "共 {total} 张谱面，{tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。",
                     total=fmt_int(total),
                     tagged=fmt_int(tagged),
                 ),
-                role="tiny",
-                wrap=True,
-            )
-        )
-        return frame
-
-    def _build_monthly_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("月度 Top200 pp")
-        chart = widgets.LineChart()
-        points = []
-        for item in payload.get("monthly_pp") or []:
-            month = str(item.get("month") or "")
-            points.append((month[2:].replace("-", "/") if len(month) >= 7 else month, float(item.get("pp") or 0)))
-        chart.set_series(points, color="blue", area=True)
-        body.addWidget(chart)
-        body.addWidget(
-            label(
-                "每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和，"
-                "并加上 bonus pp（416.6667 × (1 − 0.995^N)，N = 当月去重谱面数，最多 1000）。",
-                role="tiny",
-                wrap=True,
-            )
-        )
-        return frame
-
-    def _build_trend_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("排名走势")
-        history = [int(v) for v in (payload.get("rank_history") or []) if v]
-        dates = [str(v) for v in (payload.get("rank_history_dates") or [])]
-        if len(dates) != len(history):
-            end = date.today()
-            generated = (payload.get("meta") or {}).get("generated_at")
-            if generated:
-                try:
-                    end = datetime.fromisoformat(str(generated).replace("Z", "+00:00")).date()
-                except ValueError:
-                    pass
-            dates = [
-                (end - timedelta(days=len(history) - 1 - index)).isoformat()
-                for index in range(len(history))
-            ]
-        points = sorted(zip(dates, history), key=lambda item: item[0])
-        chart = widgets.LineChart()
-        if len(points) >= 2:
-            chart.set_series(
-                [(day, float(value)) for day, value in points],
-                invert_y=True,
-                unit=tr(" 名"),
-                integer=True,
-            )
-        body.addWidget(chart)
-        body.addWidget(
-            label(
-                "来自 osu! 资料的 rank_history，按日期从旧到新排列；越低越好。",
                 role="tiny",
                 wrap=True,
             )
@@ -1473,43 +1459,45 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ tables
     def _top_columns(self) -> list[tuple[str, int, str | None]]:
         return [
-            ("#", 40, None),
-            ("谱面", 220, None),
-            ("平台", 52, None),
-            ("SR", 72, "sr"),
-            ("Mods", 100, None),
-            ("Acc", 64, "acc"),
-            ("总 pp", 64, "pp"),
-            ("Aim pp", 62, None),
-            ("Speed pp", 68, None),
-            ("Reading pp", 74, None),
-            ("Acc pp", 62, None),
-            ("IF FC 总 pp", 82, None),
-            ("Combo", 96, None),
-            ("Miss", 42, "miss"),
-            ("日期", 84, "date"),
+            ("#", 35, None),
+            ("谱面", widgets.ScoreTable.MIN_TITLE_WIDTH, None),
+            ("平台", 56, None),
+            ("SR", 62, "sr"),
+            ("Mods", 85, None),
+            ("Acc", 70, "acc"),
+            ("总 pp", 70, "pp"),
+            ("Aim pp", 58, "pp_aim"),
+            ("Speed pp", 70, "pp_speed"),
+            ("Reading pp", 82, "pp_reading"),
+            ("Acc pp", 57, "pp_accuracy"),
+            ("IF FC pp", 68, "pp_fc"),
+            ("Combo", 92, "combo"),
+            ("Miss", 48, "miss"),
+            ("日期", 86, "date"),
         ]
 
     @staticmethod
     def _sort_value(play: dict, key: str):
-        if key == "sr":
-            return float(play.get("sr") or 0)
-        if key == "acc":
-            return float(play.get("acc") or 0)
-        if key == "miss":
-            return int(play.get("miss") or 0)
         if key == "date":
-            return str(play.get("ended_at") or "")
-        return float(play.get("pp") or 0)
+            return play.get("ended_at") or None
+        value = play.get(key)
+        if key == "pp" and value is None:
+            value = play.get("engine_pp")
+        return float(value) if value is not None else None
 
     def _sorted_top_plays(self) -> list[dict]:
-        plays = list((self.data or {}).get("top_plays") or [])
-        if self._sort_key in {"sr", "acc", "miss", "date"}:
-            plays.sort(
-                key=lambda play: self._sort_value(play, self._sort_key),
-                reverse=self._sort_dir < 0,
-            )
-        return plays
+        plays = (self.data or {}).get("top_plays") or []
+        ranked = []
+        missing = []
+        for rank, play in enumerate(plays, 1):
+            score = play if play.get("position") else {**play, "position": rank}
+            value = self._sort_value(play, self._sort_key)
+            if value is None:
+                missing.append(score)
+            else:
+                ranked.append((value, score))
+        ranked.sort(key=lambda pair: pair[0], reverse=self._sort_dir < 0)
+        return [score for _, score in ranked] + missing
 
     def _on_top_header_click(self, column: int) -> None:
         columns = self._top_columns()
@@ -1522,40 +1510,19 @@ class MainWindow(QMainWindow):
             self._sort_dir *= -1
         else:
             self._sort_key = key
-            self._sort_dir = -1 if key in {"sr", "acc", "pp"} else 1
+            self._sort_dir = 1 if key == "miss" else -1
         self._refresh_top_table()
 
     def _fill_top_table(self, table: QTableWidget) -> None:
         plays = self._sorted_top_plays()
-        columns = self._top_columns()
         table.setRowCount(len(plays))
         for row_index, play in enumerate(plays):
-            # Room for wrapped map title + artist/version lines.
-            table.setRowHeight(row_index, 80)
+            table.setRowHeight(row_index, 68)
             map_id = int(play.get("beatmap_id") or 0)
-            title = str(play.get("title") or "—")
-            artist = str(play.get("artist") or "")
-            version = str(play.get("version") or "")
             cell = QWidget()
             cell_layout = QVBoxLayout(cell)
             cell_layout.setContentsMargins(6, 4, 6, 4)
-            cell_layout.setSpacing(0)
-            title_html = (
-                f"<a href='https://osu.ppy.sh/b/{map_id}' style='color:{theme.TEXT};text-decoration:none;font-weight:700;'>{title}</a>"
-                if map_id > 0
-                else f"<span style='color:{theme.TEXT};font-weight:700;'>{title}</span>"
-            )
-            title_label = QLabel(
-                title_html
-                + f"<br><span style='color:{theme.MUTED};font-size:11.5px;'>{artist} · [{version}]</span>"
-            )
-            title_label.setWordWrap(True)
-            title_label.setTextFormat(Qt.TextFormat.RichText)
-            if map_id > 0:
-                title_label.setOpenExternalLinks(True)
-            title_label.setToolTip(f"{title}\n{artist} · [{version}]")
-            title_label.setStyleSheet("background: transparent;")
-            cell_layout.addWidget(title_label)
+            cell_layout.addWidget(widgets.ScoreTitle(play))
             table.setCellWidget(row_index, 1, cell)
 
             mods = str(play.get("mods") or "NM")
@@ -1567,6 +1534,9 @@ class MainWindow(QMainWindow):
             ):
                 pill_item = QTableWidgetItem(text)
                 pill_item.setData(ROLE, kind)
+                if column == 4:
+                    pill_item.setToolTip(widgets.mod_text(text))
+                    pill_item.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
                 pill_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 pill_item.setTextAlignment(
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -1591,7 +1561,13 @@ class MainWindow(QMainWindow):
                 cell_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 return cell_item
 
-            table.setItem(row_index, 0, item(str(row_index + 1), align=Qt.AlignmentFlag.AlignCenter))
+            search = " ".join((
+                str(play.get("title") or ""), str(play.get("artist") or ""),
+                str(play.get("version") or ""), str(map_id), mods, platform, widgets.mod_text(mods),
+            )).casefold()
+            rank = widgets.RankItem(play["position"], search)
+            rank.setData(ROLE, map_id)
+            table.setItem(row_index, 0, rank)
             sr = play.get("sr")
             sr_item = QTableWidgetItem(f"{float(sr):.2f}★" if sr is not None else "—")
             sr_item.setData(ROLE, float(sr) if sr is not None else None)
@@ -1604,45 +1580,33 @@ class MainWindow(QMainWindow):
                 5,
                 item(f"{float(acc):.2f}%" if acc is not None else "—", color=acc_color),
             )
-            pp = play.get("pp")
-            table.setItem(
-                row_index,
-                6,
-                item(
-                    fmt_pp(pp if pp is not None else play.get("engine_pp")),
-                    color=theme.PINK_SOFT,
-                    bold=True,
-                ),
-            )
-            for column, key in ((7, "pp_aim"), (8, "pp_speed"), (9, "pp_reading")):
-                value = play.get(key)
-                table.setItem(
-                    row_index,
-                    column,
-                    item(f"{round(float(value)):,}" if value is not None else "—"),
-                )
-            for column, key, color in (
-                (10, "pp_accuracy", None),
-                (11, "pp_fc", theme.PINK_SOFT),
+            breakdown = widgets.score_pp_tip(play)
+            for column, key in enumerate(
+                ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), start=6
             ):
                 value = play.get(key)
-                table.setItem(
-                    row_index,
-                    column,
-                    item(
-                        f"{round(float(value)):,}" if value is not None else "—",
-                        color=color,
-                    ),
+                if key == "pp" and value is None:
+                    value = play.get("engine_pp")
+                cell = item(
+                    fmt_pp(value),
+                    color=theme.PINK_SOFT if key in ("pp", "pp_fc") else None,
+                    bold=key == "pp",
                 )
+                cell.setToolTip(breakdown)
+                table.setItem(row_index, column, cell)
             combo = play.get("combo")
-            max_combo = play.get("max_combo")
-            combo_text = f"{fmt_int(combo)}/{fmt_int(max_combo)}" if combo and max_combo else "—"
-            table.setItem(row_index, 12, item(combo_text))
-            miss = int(play.get("miss") or 0)
+            combo_text = fmt_int(combo)
+            if combo is not None and play.get("max_combo"):
+                combo_text += f"/{fmt_int(play['max_combo'])}"
+            # Five-digit combos fit if we omit grouping marks in the cell.
+            combo_cell = item(combo_text.replace(",", "") if len(combo_text) > 11 else combo_text)
+            combo_cell.setToolTip(combo_text)
+            table.setItem(row_index, 12, combo_cell)
+            miss = play.get("miss")
             table.setItem(
                 row_index,
                 13,
-                item(str(miss), color=theme.RED if miss else None, bold=bool(miss)),
+                item(fmt_int(miss), color=theme.RED if miss else None, bold=bool(miss)),
             )
             table.setItem(row_index, 14, item(fmt_date(play.get("ended_at"))))
 
@@ -1653,14 +1617,16 @@ class MainWindow(QMainWindow):
         height: int,
         header_bg: str | None = None,
     ) -> QTableWidget:
-        table = QTableWidget()
+        table = widgets.ScoreTable()
         table.setColumnCount(len(columns))
         table.setHorizontalHeaderLabels([tr(name) for name, _, _ in columns])
         table.verticalHeader().setVisible(False)
         table.setShowGrid(False)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         table.setWordWrap(False)
         table.setAlternatingRowColors(False)
         table.setStyleSheet("QTableWidget { background: transparent; }")
@@ -1675,48 +1641,130 @@ class MainWindow(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         for index, (_, width, _) in enumerate(columns):
             table.setColumnWidth(index, width)
-        if len(columns) > 2:
-            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         table.setFixedHeight(height)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         return table
 
-    def _refresh_top_table(self) -> None:
-        if self._top_holder is None:
-            return
-        table = self._make_top_table()
-        self._clear_layout(self._top_holder)
-        self._top_holder.addWidget(table)
+    def _filter_maps(self, text: str) -> None:
+        self._table_query = text
+        terms = text.casefold().split()
+        count = 0
+        for row, searchable in enumerate(self._map_index):
+            matched = all(term in searchable for term in terms)
+            self.top_table.setRowHidden(row, not matched)
+            count += int(matched)
+        self.map_count.setText(f"{count} / {len(self._map_index)}")
+        self.map_empty.setVisible(count == 0)
+        self.top_table.verticalScrollBar().setValue(0)
 
-    def _make_top_table(self) -> QTableWidget:
-        columns = self._top_columns()
+    def _refresh_top_table(self) -> None:
+        table = self.top_table
         labels = []
-        for name, _, key in columns:
-            label_text = tr(name)
-            if key and key == self._sort_key:
-                label_text += " ▼" if self._sort_dir < 0 else " ▲"
-            labels.append(label_text)
-        table = self._make_table(columns, height=560)
-        table.setHorizontalHeaderLabels(labels)
+        table.setUpdatesEnabled(False)
+        try:
+            for name, _, key in self._top_columns():
+                title = tr(name)
+                if key and key == self._sort_key:
+                    title += " ▼" if self._sort_dir < 0 else " ▲"
+                labels.append(title)
+            table.setHorizontalHeaderLabels(labels)
+            if not table.rowCount():
+                self._fill_top_table(table)
+            else:
+                order = {play["position"]: i for i, play in enumerate(self._sorted_top_plays())}
+                for i in range(table.rowCount()):
+                    rank = table.item(i, 0)
+                    rank.order = order[rank.position]
+                # Qt moves the map links and their delegates along with the score.
+                table.sortItems(0, Qt.SortOrder.AscendingOrder)
+            self._map_index = [table.item(i, 0).search for i in range(table.rowCount())]
+            self._filter_maps(self._table_query)
+            self._apply_columns()
+        finally:
+            table.setUpdatesEnabled(True)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._sections_ready and not self._dashboard_dirty:
+            self._fit_nav()
+
+    def _full_columns(self) -> bool:
+        if self._expanded_columns is not None:
+            return self._expanded_columns
+        return self.top_table.viewport().width() >= sum(w for _, w, _ in self._top_columns())
+
+    def _toggle_columns(self) -> None:
+        self._expanded_columns = not self._full_columns()
+        self._apply_columns()
+
+    def _apply_columns(self) -> None:
+        expanded = self._full_columns()
+        columns = self._top_columns()
+        hidden = set()
+        if not expanded:
+            # Keep IF FC on medium displays. Respect an explicit compact choice
+            # and never hide the column that explains the ordering.
+            hidden = {i for i in range(7, 11) if columns[i][2] != self._sort_key}
+            available = self.top_table.viewport().width()
+            required = sum(w for i, (_, w, _) in enumerate(columns) if i not in hidden)
+            for i in (11, 12, 14):
+                _, width, key = columns[i]
+                if key == self._sort_key:
+                    continue
+                if required > available or (i == 11 and self._expanded_columns is False):
+                    hidden.add(i)
+                    required -= width
+        for index in range(len(columns)):
+            if self.top_table.isColumnHidden(index) != (index in hidden):
+                self.top_table.setColumnHidden(index, index in hidden)
+        self.top_table.fit_title()
+        self.columns_button.setText(tr("精简列") if expanded else tr("全部列"))
+
+    def _build_top_table_card(self, payload: dict) -> QWidget:
+        search = QWidget()
+        row = QHBoxLayout(search)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.map_count = label("", role="muted")
+        self.map_search = QLineEdit()
+        self.map_search.setMinimumWidth(310)
+        self.map_search.setPlaceholderText(tr("搜索谱面、曲师、难度或 Mods") + "  ·  Ctrl+F")
+        self.map_search.setAccessibleName(tr("搜索谱面、曲师、难度或 Mods"))
+        self.map_search.setClearButtonEnabled(True)
+        self.map_search.setText(self._table_query)
+        self.map_search.textChanged.connect(self._filter_maps)
+        row.addWidget(self.map_count)
+        row.addWidget(self.map_search)
+        self.columns_button = self._button("全部列", self._toggle_columns, "topbarButton")
+        self.columns_button.setToolTip(tr("显示或隐藏各项 pp 和 IF FC"))
+        row.addWidget(self.columns_button)
+        frame, body = widgets.card("Top 200 成绩", right=search)
+        self.map_empty = label("没有匹配的成绩，请尝试其他关键词。", role="warn")
+        body.addWidget(self.map_empty)
+        self.top_table = table = self._make_table(self._top_columns(), height=510)
+        table.setStyleSheet(
+            "QTableWidget { background: transparent; }"
+            "QTableWidget::item { padding: 4px 3px; }"
+            "QHeaderView::section { padding: 8px 3px; }"
+        )
+        for i, (name, _, _) in enumerate(self._top_columns()):
+            header = table.horizontalHeaderItem(i)
+            if i >= 5:
+                header.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            elif i in (1, 4):
+                header.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            header.setToolTip(tr("IF FC 总 pp" if name == "IF FC pp" else name))
+        table.viewportWidthChanged.connect(self._apply_columns)
+        table.horizontalHeader().setSectionsClickable(True)
         table.horizontalHeader().sectionClicked.connect(self._on_top_header_click)
         pill_delegate = widgets.PillDelegate(table)
         table.setItemDelegateForColumn(2, pill_delegate)
-        table.setItemDelegateForColumn(4, pill_delegate)
+        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
         table.setItemDelegateForColumn(3, widgets.StarRatingDelegate(table))
-        self._fill_top_table(table)
-        return table
-
-    def _build_top_table_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("Top 200 成绩")
-        holder = QVBoxLayout()
-        self._top_holder = holder
-        table = self._make_top_table()
-        holder.addWidget(table)
-        body.addLayout(holder)
+        self._refresh_top_table()
+        body.addWidget(table)
         body.addWidget(
             label(
-                "总 pp = Norm(1.1, Aim/Speed/Accuracy/Reading) × 1.12（官方公式，所以四项相加不等于总 pp）；"
-                "IF FC = 保持当前 accuracy、miss=0、满连击重算。",
+                "悬停总 pp 查看各项明细。四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。",
                 role="tiny",
                 wrap=True,
             )
@@ -1734,7 +1782,13 @@ class MainWindow(QMainWindow):
         right_layout = QHBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(6)
-        if include or exclude or platform != "all":
+        if len(include) + len(exclude) > 4:
+            rules = widgets.pill(tr("{n} 项条件", n=len(include) + len(exclude)))
+            rules.setToolTip("  ".join([f"✓ {m}" for m in include] + [f"× {m}" for m in exclude]))
+            right_layout.addWidget(rules)
+            if platform != "all":
+                right_layout.addWidget(widgets.pill(platform, platform))
+        elif include or exclude or platform != "all":
             for mod in include:
                 right_layout.addWidget(widgets.chip(mod, include=True))
             for mod in exclude:
@@ -1748,18 +1802,9 @@ class MainWindow(QMainWindow):
         clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
         clear_button.clicked.connect(self._clear_filter)
         right_layout.addWidget(clear_button)
-        frame, body = widgets.card("模组筛选结果", right=right)
+        frame, body = widgets.card("筛选结果", right=right)
 
-        bonus_note = (
-            tr("bonus {bonus}（按官方总分反推）", bonus=fmt_pp(pp.get("bonus")))
-            if pp.get("bonus_source") == "derived"
-            else tr(
-                "bonus {bonus}（N={n}）",
-                bonus=fmt_pp(pp.get("bonus")),
-                n=fmt_int(counts.get("unique_maps")),
-            )
-        )
-        breakdown = f"{fmt_pp(pp.get('weighted'))} + {bonus_note} = {fmt_pp(pp.get('total'))}"
+        breakdown = f"{fmt_pp(pp.get('weighted'))} + {fmt_pp(pp.get('bonus'))} bonus"
         metrics = QWidget()
         grid = QGridLayout(metrics)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -1784,35 +1829,21 @@ class MainWindow(QMainWindow):
             grid.setColumnStretch(index, 1)
         body.addWidget(metrics)
 
-        plat_label = {"all": tr("全部平台"), "stable": tr("仅 stable"), "lazer": tr("仅 lazer")}.get(
-            platform, platform
-        )
-        scope = result.get("scope")
-        if scope == "top100-only":
-            scope_note = tr("（旧缓存只有 Top100；点刷新可采集 best 200）")
-        elif scope == "extended":
-            scope_note = tr(
-                "（已采集官方 best 200，共 {n} 条；不含最近游玩）",
-                n=fmt_int(counts.get("scores")),
-            )
+        if self.current_kind == "demo":
+            scope = tr("演示成绩")
+        elif result.get("scope") == "all-scored":
+            scope = tr("本地计分成绩")
+        elif result.get("scope") == "extended":
+            scope = tr("官方最佳成绩")
         else:
-            scope_note = ""
-        rules = []
-        if include:
-            rules.append(tr("包含 {mods}", mods=" + ".join(include)))
-        if exclude:
-            rules.append(tr("不包含 {mods}", mods=" + ".join(exclude)))
-        target = tr("同时满足「{rules}」", rules="、".join(rules)) if rules else tr("全部计分")
-        note = tr(
-            "仅统计{target}的成绩，平台：{platform}{scope}；每图最佳成绩参与 0.95^i 加权，bonus 按命中唯一谱面数计算（416.6667 × (1 − 0.995^N)）。",
-            target=target,
-            platform=plat_label,
-            scope=scope_note,
-        )
+            scope = tr("已缓存的最佳成绩")
+        note = tr("基于{scope}，每张谱面只取最高 pp。筛选仅影响本表。", scope=scope)
         body.addWidget(label(note, role="tiny", wrap=True))
 
-        table = self._make_filter_table(result)
-        body.addWidget(table)
+        if result.get("top_plays"):
+            body.addWidget(self._make_filter_table(result))
+        else:
+            body.addWidget(label("没有符合条件的成绩。请调整模组或平台。", role="warn"))
         return frame
 
     def _make_filter_table(self, result: dict) -> QTableWidget:
@@ -1827,13 +1858,16 @@ class MainWindow(QMainWindow):
             ("权重", 60, None),
             ("日期", 94, None),
         ]
-        table = self._make_table(columns, height=360, header_bg=theme.TABLE_HEAD)
         rows = result.get("top_plays") or []
+        table = self._make_table(columns, height=min(410, 54 + 46 * len(rows)), header_bg=theme.TABLE_HEAD)
+        delegate = widgets.PillDelegate(table)
+        table.setItemDelegateForColumn(2, delegate)
+        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
         table.setRowCount(len(rows))
         for row_index, play in enumerate(rows):
             table.setRowHeight(row_index, 46)
             map_id = int(play.get("beatmap_id") or 0)
-            title = str(play.get("title") or "—")
+            title = escape(str(play.get("title") or "—"))
             cell = QWidget()
             cell_layout = QVBoxLayout(cell)
             cell_layout.setContentsMargins(6, 4, 6, 4)
@@ -1858,12 +1892,13 @@ class MainWindow(QMainWindow):
                 (2, "lazer" if platform == "lazer" else "stable", platform),
                 (4, mod_kind, mods),
             ):
-                holder = QWidget()
-                holder_layout = QHBoxLayout(holder)
-                holder_layout.setContentsMargins(4, 0, 4, 0)
-                holder_layout.addWidget(widgets.pill(text, kind))
-                holder_layout.addStretch(1)
-                table.setCellWidget(row_index, column, holder)
+                badge = QTableWidgetItem(text)
+                badge.setData(ROLE, kind)
+                if column == 4:
+                    badge.setToolTip(widgets.mod_text(text))
+                    badge.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
+                badge.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                table.setItem(row_index, column, badge)
 
             def item(text: str, *, align=Qt.AlignmentFlag.AlignRight, color: str | None = None):
                 cell_item = QTableWidgetItem(text)
@@ -1957,59 +1992,52 @@ class MainWindow(QMainWindow):
     def _open_mod_filter(self) -> None:
         if not self.data:
             return
-        dialog = ModFilterDialog(self, self.data, self.mod_include, self.mod_exclude)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if self.current_kind == "local":
+            player = str(self.local_player) if self.local_player is not None else None
+            query = partial(self.api.local_mod_filter, self.local_mode, player)
+        else:
+            query = partial(self.api.player_mod_filter, self.current_user)
+        dialog = ModFilterDialog(
+            self, self.data, self.mod_include, self.mod_exclude,
+            platform=(self.filter_result or {}).get("platform", "all"), query=query,
+        )
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if not accepted or dialog.filter_result is None:
             return
-        self.mod_include = dialog.include
-        self.mod_exclude = dialog.exclude
-        counts = self._platform_counts()
-        platform_dialog = PlatformDialog(self, counts)
-        if platform_dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        platform = platform_dialog.platform or "all"
-        try:
-            if self.current_kind == "local":
-                result = self.api.local_mod_filter(
-                    self.local_mode,
-                    str(self.local_player),
-                    ",".join(self.mod_include),
-                    ",".join(self.mod_exclude),
-                    platform,
-                )
-            else:
-                result = self.api.player_mod_filter(
-                    self.current_user,
-                    ",".join(self.mod_include),
-                    ",".join(self.mod_exclude),
-                    platform,
-                )
-        except Exception as exc:  # noqa: BLE001
-            self._show_error(str(exc))
-            return
-        self.filter_result = result
-        self._render_dashboard(self.data, keep_scroll=True)
+        self.mod_include, self.mod_exclude = dialog.include, dialog.exclude
+        self.filter_result = dialog.filter_result
+        self._remove_filter_card()
+        self.filter_card = self._build_filter_card(self.filter_result)
+        widgets.localize_buttons(self.filter_card)
+        self.dash_layout.insertWidget(self.dash_layout.indexOf(self._sections["skills"]), self.filter_card)
+        self._update_filter_button()
+        QTimer.singleShot(0, self.filter_card, self._show_filter_result)
 
-    def _platform_counts(self) -> dict[str, int]:
-        data = self.data or {}
-        pool = data.get("pool_platforms")
-        if isinstance(pool, dict):
-            stable = int(pool.get("stable") or 0)
-            lazer = int(pool.get("lazer") or 0)
-            return {"stable": stable, "lazer": lazer, "all": stable + lazer}
-        stable = lazer = 0
-        for play in data.get("top_plays") or []:
-            platform = play.get("platform") or ("lazer" if play.get("is_lazer") else "stable")
-            if platform == "stable":
-                stable += 1
-            else:
-                lazer += 1
-        return {"stable": stable, "lazer": lazer, "all": stable + lazer}
+    def _show_filter_result(self) -> None:
+        if self.filter_card is not None:
+            self.dash_scroll.verticalScrollBar().setValue(self.filter_card.y() - 12)
 
-    def _clear_filter(self) -> None:
+    def _update_filter_button(self) -> None:
+        text = tr("编辑筛选") if self.filter_result else tr("筛选成绩")
+        self.filter_button.setText(text)
+        if self._sections_ready:
+            self._fit_nav()
+
+    def _remove_filter_card(self) -> None:
+        if self.filter_card is not None:
+            self.dash_layout.removeWidget(self.filter_card)
+            self.filter_card.hide()
+            self.filter_card.deleteLater()
+            self.filter_card = None
+
+    def _reset_filter(self) -> None:
         self.filter_result = None
         self.mod_include = []
         self.mod_exclude = []
-        if self.filter_card is not None:
-            self.filter_card.setParent(None)
-            self.filter_card.deleteLater()
-            self.filter_card = None
+
+    def _clear_filter(self) -> None:
+        self._reset_filter()
+        self._remove_filter_card()
+        self._update_filter_button()
+        self._jump("overview")

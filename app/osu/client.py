@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from app.config import Settings
+from app.config import APP_VERSION, Settings
 from app.osu.auth import (
     OsuApiError,
     OsuNotFound,
@@ -29,7 +30,7 @@ class OsuClient:
             headers={
                 "Accept": "application/json",
                 "x-api-version": API_VERSION,
-                "User-Agent": "osu-insight/0.1 (local analysis)",
+                "User-Agent": f"osu-insight/{APP_VERSION} (local analysis)",
             },
         )
         self._tokens = TokenProvider(settings.osu_client_id, settings.osu_client_secret)
@@ -120,8 +121,21 @@ class OsuClient:
             path = f"/api/v2/users/{quote(ident, safe='@')}/osu"
         return await self._request("GET", path)
 
+    async def get_performance_ranking(self, page: int, country: str | None = None) -> list[dict]:
+        """Read one public osu!standard performance page, never crawl the leaderboard."""
+        params = {"cursor[page]": max(1, min(page, 200))}
+        if country:
+            params["country"] = country
+        data = await self._request("GET", "/api/v2/rankings/osu/performance", params=params)
+        return (data.get("ranking") or []) if isinstance(data, dict) else []
+
     async def get_beatmapset(self, beatmapset_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/api/v2/beatmapsets/{int(beatmapset_id)}")
+
+    async def get_country_ranking(self) -> list[dict]:
+        """Country populations for locating alternative public boards with usable coverage."""
+        data = await self._request("GET", "/api/v2/rankings/osu/country")
+        return (data.get("ranking") or []) if isinstance(data, dict) else []
 
     async def get_best_scores(self, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
         payload = await self._request(
@@ -166,6 +180,7 @@ class OsuClient:
         *,
         best_pages: int = 2,
         recent_limit: int = 0,
+        on_page: Callable[[list[dict]], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Best scores only (up to 200), de-duplicated by score id.
 
@@ -189,6 +204,8 @@ class OsuClient:
                 user_id, "best", limit=100, offset=page * 100
             )
             add(rows)
+            if rows and on_page:
+                on_page(list(collected))
             if len(rows) < 100:
                 break
 

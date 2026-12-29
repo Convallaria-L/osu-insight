@@ -6,11 +6,12 @@ both front-ends can present the same messages.
 from __future__ import annotations
 
 import json
-from typing import Any
+from pathlib import Path
 
+from app import setup as setup_state
 from app.analysis import mod_filter
 from app.bridge import bridge_available
-from app.config import APP_VERSION, ROOT, settings
+from app.config import APP_VERSION, ASSET_ROOT, ROOT, settings
 from app.db import Database
 from app.demo import DEMO_USER_ID
 
@@ -76,7 +77,7 @@ def meta(db: Database, api_configured: bool) -> dict:
         "home": str(ROOT),
         "frozen": bool(getattr(__import__("sys"), "frozen", False)),
         "engine_ready": bridge_available(),
-        "demo_available": (ROOT / "demo" / "bundle.json").exists(),
+        "demo_available": (ASSET_ROOT / "demo" / "bundle.json").exists(),
         "local_available": LOCAL_INDEX.exists()
         or LOCAL_PLAYERS_DIR.exists()
         or LOCAL_OFFICIAL.exists()
@@ -87,8 +88,8 @@ def meta(db: Database, api_configured: bool) -> dict:
             for mode, path in (("official", LOCAL_OFFICIAL), ("all", LOCAL_ALL))
             if path.exists()
         ],
-        "local_player": _json(LOCAL_PLAYER) if LOCAL_PLAYER.exists() else None,
-        "local_players": _json(LOCAL_INDEX) if LOCAL_INDEX.exists() else [],
+        "local_player": _default_player(),
+        "local_players": local_players(),
         "algorithm_epoch": settings.algorithm_epoch,
         "rate_limit_per_minute": settings.rate_limit_per_minute,
         "mode": "osu",
@@ -98,6 +99,7 @@ def meta(db: Database, api_configured: bool) -> dict:
             "beatmap_attributes",
             "skills",
             "archetype",
+            "skill_comparisons",
         ],
         "db": str(settings.database_path),
     }
@@ -153,32 +155,78 @@ def player_mod_filter(
     return result
 
 
-def local_payload(mode: str, player: str | None = None) -> dict:
-    if mode not in {"official", "all"}:
-        raise ServiceError("mode 必须是 official 或 all", 400)
+def _default_player() -> dict | None:
+    try:
+        player = _json(LOCAL_PLAYER)
+    except (OSError, ValueError):
+        return None
+    return player if isinstance(player, dict) and str(player.get("id")).isdigit() else None
 
+
+def _local_path(mode: str, player: str | None) -> Path:
+    """Use the same path for preflight and reads, including single-player exports."""
+    if mode not in {"official", "all"} or (player and not str(player).isdigit()):
+        raise ServiceError("无效的本地玩家或计分范围")
     if player:
-        if not str(player).isdigit():
-            raise ServiceError("player 必须是数字 user id", 400)
-        path = LOCAL_PLAYERS_DIR / str(player) / ("all.json" if mode == "all" else "official.json")
-        if not path.exists():
-            raise ServiceError(
-                f"没有 player {player} 的 {mode} 分析；先运行 scripts/import_all_players.py",
-                404,
-            )
-    else:
-        path = LOCAL_ALL if mode == "all" else LOCAL_OFFICIAL
-        if not path.exists() and mode == "official":
-            path = LOCAL_ANALYSIS
-        if not path.exists():
-            raise ServiceError(
-                "还没有本地分析结果。先运行：python scripts/import_all_players.py",
-                404,
-            )
+        specific = LOCAL_PLAYERS_DIR / str(player) / f"{mode}.json"
+        if specific.is_file() or LOCAL_INDEX.is_file():
+            return specific
+        # Older single-player imports have only the root files. Never show
+        # another user's payload if a new player was requested.
+        if str((_default_player() or {}).get("id")) != str(player):
+            return specific
+    if mode == "all":
+        return LOCAL_ALL
+    return LOCAL_OFFICIAL if LOCAL_OFFICIAL.is_file() else LOCAL_ANALYSIS
 
-    payload = _json(path)
+
+def local_plan(mode: str, player: str | None = None) -> dict:
+    """Check disk on each visit. Cached results remain useful on a different PC."""
+    path = _local_path(mode, player)
+    paths = setup_state.local_paths()
+    realm = Path(paths["lazer"]["path"])
+    stable = Path(paths["stable"]["path"]) / "scores.db"
+    cached = path.is_file()
+    fresh = False
+    if cached:
+        try:
+            modified = path.stat().st_mtime
+            fresh = not any(
+                source.is_file() and source.stat().st_mtime > modified + 2
+                for source in (realm, stable)
+            )
+        except OSError:
+            pass
+    # import_all_players discovers players in client.realm, even with stable installed.
+    problem = None
+    if not paths["lazer"]["available"]:
+        problem = "missing_realm"
+    elif not bridge_available():
+        problem = "missing_engine"
+    # A newly selected database can be older than the previous result and
+    # contain entirely different users. A per-player refresh would miss them.
+    changed_at = settings.local_directories_changed_at
+    try:
+        rescan = (LOCAL_INDEX.is_file() and not local_players()) or bool(
+            changed_at and (not LOCAL_INDEX.is_file() or LOCAL_INDEX.stat().st_mtime < changed_at)
+        )
+    except OSError:
+        rescan = True
+    return {"cached": cached, "fresh": fresh and not rescan, "problem": problem, "rescan": rescan}
+
+
+def local_payload(mode: str, player: str | None = None, *, refresh_tags: bool = True) -> dict:
+    path = _local_path(mode, player)
+    if not path.is_file():
+        raise ServiceError("没有对应的本地成绩，请重新分析。", 404)
+    try:
+        payload = _json(path)
+        if not isinstance(payload, dict) or not isinstance(payload.get("meta", {}), dict):
+            raise ValueError("invalid local analysis")
+    except (OSError, ValueError) as exc:
+        raise ServiceError("本地缓存无法读取，请重试以重新分析。", 409) from exc
     payload.setdefault("meta", {})["mode"] = mode
-    return _refresh_tag_fields(payload)
+    return _refresh_tag_fields(payload) if refresh_tags else payload
 
 
 def local_plays(mode: str, player: str | None = None) -> list[dict] | None:
@@ -186,7 +234,7 @@ def local_plays(mode: str, player: str | None = None) -> list[dict] | None:
     if player:
         base = LOCAL_PLAYERS_DIR / str(player)
     elif LOCAL_PLAYER.exists():
-        info = _json(LOCAL_PLAYER)
+        info = _default_player() or {}
         base = LOCAL_PLAYERS_DIR / str(info.get("id")) if info.get("id") else None
     else:
         base = None
@@ -229,17 +277,26 @@ def local_mod_filter(
 
 
 def local_players() -> list:
-    if LOCAL_INDEX.exists():
-        return _json(LOCAL_INDEX)
-    if LOCAL_PLAYER.exists():
-        return [_json(LOCAL_PLAYER)]
-    return []
+    if LOCAL_INDEX.is_file():
+        try:
+            entries = _json(LOCAL_INDEX)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(entries, list):
+            return []
+        return [
+            item for item in entries
+            if isinstance(item, dict) and str(item.get("id")).isdigit() and item.get("username")
+        ]
+    player = _default_player()
+    return [player] if player else []
 
 
 def local_player_info() -> dict:
-    if not LOCAL_PLAYER.exists():
+    player = _default_player()
+    if not player:
         raise ServiceError("还没有本地玩家信息", 404)
-    return _json(LOCAL_PLAYER)
+    return player
 
 
 def reconcile_report(user: str) -> dict:
