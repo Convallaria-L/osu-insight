@@ -64,6 +64,7 @@ def test_normalise_filter_accepts_dt_bucket_label():
 def test_no_conditions_keeps_every_score_including_nm():
     plays = [play(1, 100.0, "HR"), play(2, 80.0, "NM"), play(3, 60.0, "DT")]
     result = compute(plays)
+    assert result["top_plays"][0]["rank"] == "S"
     assert result["counts"]["matched"] == 3
     assert result["include"] == [] and result["exclude"] == []
     assert result["platform"] == "all"

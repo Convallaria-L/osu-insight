@@ -28,6 +28,18 @@ import re
 from typing import Any, Iterable
 
 from app.osu.mods import KNOWN
+from app.osu.stable_db import rank_letter
+
+def _rank(play: dict[str, Any]) -> str | None:
+    exact = play.get("rank")
+    if exact:
+        return str(exact)
+    accuracy = play.get("acc")
+    if accuracy is None:
+        return None
+    miss = int(play.get("miss") or 0)
+    return rank_letter(float(accuracy), miss, float(accuracy) >= 100.0 and miss == 0)
+
 
 BONUS_BASE = 416.6667
 BONUS_DECAY = 0.995
@@ -217,6 +229,7 @@ def compute(
                 "mods": play.get("mods"),
                 "acc": play.get("acc"),
                 "pp": play.get("pp"),
+                "rank": _rank(play),
                 "weight": round(0.95 ** (position - 1), 6),
                 "combo": play.get("combo"),
                 "max_combo": play.get("max_combo"),

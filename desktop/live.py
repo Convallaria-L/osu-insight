@@ -99,8 +99,8 @@ class LivePanel(QWidget):
         self.matches = label("", role="muted")
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText(tr("搜索谱面或 Mods"))
-        self.search.setToolTip(tr("搜索谱面、曲师、难度或 Mods") + "  ·  Ctrl+F")
+        self.search.setPlaceholderText(tr("搜索谱面、曲师或难度名"))
+        self.search.setToolTip(tr("搜索谱面、曲师或难度名") + "  ·  Ctrl+F")
         self.search.setAccessibleName(self.search.toolTip())
         self.search.setMinimumWidth(195)
         self.search.textChanged.connect(self.filter)
@@ -220,9 +220,7 @@ class LivePanel(QWidget):
                             title,
                             diff,
                             str(p.get("beatmap_id")),
-                            mods,
                             str(p.get("platform") or ""),
-                            mod_text(mods),
                         ]
                     ).casefold()
                 )

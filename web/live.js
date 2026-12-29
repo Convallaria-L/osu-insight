@@ -3,7 +3,7 @@
 function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
   const {t, modIconsHtml, searchText, tagBars} = ui;
   const wrap = $("#live-wrap"), input = $("#live-search"), rows = $("#live-rows");
-  let owner, shown, lastList, lastUser, lastLanguage;
+  let owner, shown, lastList, lastUser, lastOnline, lastLanguage;
 
   function filter() {
     const terms = input.value.trim().toLowerCase().split(/\s+/);
@@ -26,17 +26,35 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
     if (owner && wrap.clientHeight) owner.liveScroll = wrap.scrollTop;
   };
 
-  function identity(user, cached, raw) {
+  function identity(user, cached, raw, online) {
     $("#live-badge").textContent = raw ? t("lazer 原始记录 · 重算中") : cached ? t("上次结果") : t("实时预览");
-    if (lastUser === user) return;
+    if (lastUser === user && lastOnline === online) return;
     lastUser = user;
+    lastOnline = online;
     const avatar = $("#live-avatar"), art = $("#live-cover");
+    const profileUrl = online && user.id
+      ? `https://osu.ppy.sh/users/${encodeURIComponent(user.id)}` : "";
+    if (profileUrl) {
+      avatar.href = profileUrl;
+      avatar.target = "_blank";
+      avatar.rel = "noopener noreferrer";
+    } else {
+      avatar.removeAttribute("href");
+      avatar.removeAttribute("target");
+      avatar.removeAttribute("rel");
+    }
     avatar.textContent = (user.username || "?").slice(0, 2).toUpperCase();
     art.replaceChildren();
     const guard = () => user === lastUser;
     remoteImage(user.avatar_url, avatar, true, guard);
     remoteImage(user.cover_url, art, true, guard);
-    $("#live-user").textContent = user.username || "—";
+    const name = user.username || "—";
+    if (profileUrl) {
+      $("#live-user").innerHTML =
+        `<a href="${esc(profileUrl)}" target="_blank" rel="noopener noreferrer">${esc(name)}</a>`;
+    } else {
+      $("#live-user").textContent = name;
+    }
     const pairs = [];
     if (user.global_rank) pairs.push([t("全球排名"), "#" + fmtInt(user.global_rank)]);
     if (user.country_rank) pairs.push([t("地区排名") + (user.country_code ? " · " + user.country_code : ""), "#" + fmtInt(user.country_rank)]);
@@ -68,7 +86,7 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
       const map = Number(p.beatmap_id) > 0
         ? `<a href="https://osu.ppy.sh/b/${Number(p.beatmap_id)}" target="_blank" rel="noreferrer">${label}</a>`
         : label;
-      return `<tr data-search="${esc(searchText(p))}" data-id="${esc(p.beatmap_id)}">
+      return `<tr data-search="${esc(searchText(p, {includeMods: false}))}" data-id="${esc(p.beatmap_id)}">
         <td>${esc(p.position ?? "—")}</td><td>${map}<small>${esc([p.artist,p.version].filter(Boolean).join(" · "))}</small></td>
         <td>${modIconsHtml(p.mods)}</td><td>${p.acc == null ? "—" : Number(p.acc).toFixed(2)+"%"}</td>
         <td>${fmtPp(p.pp)}</td></tr>`;
@@ -97,14 +115,14 @@ function createLiveView({$, esc, fmtInt, fmtPp, ui, remoteImage}) {
     if (owner !== task || lastLanguage !== ui.language()) {
       owner = task;
       lastLanguage = ui.language();
-      shown = lastUser = lastList = null;
+      shown = lastUser = lastOnline = lastList = null;
       input.value = owner.liveQuery || "";
-      input.placeholder = t("搜索谱面或 Mods");
-      input.title = t("搜索谱面、曲师、难度或 Mods") + " · Ctrl+F";
+      input.placeholder = t("搜索谱面、曲师或难度名");
+      input.title = t("搜索谱面、曲师或难度名") + " · Ctrl+F";
     }
     if (!active || data === shown) return;
     shown = data;
-    identity(data.user, data.cached, data.raw_local);
+    identity(data.user, data.cached, data.raw_local, task.key.startsWith("api:"));
     const plays = data.top_plays || [];
     list(plays);
     const skills = data.skills3;

@@ -45,9 +45,30 @@ function createInterface({$, esc}) {
   for (const el of document.querySelectorAll("[title],[placeholder],[aria-label]")) {
     for (const attr of ["title", "placeholder", "aria-label"]) {
       const value = el.getAttribute(attr);
-      if (value && hasChinese(value)) originals.push(() => el.setAttribute(attr, t(value)));
+      if (!value || !hasChinese(value)) continue;
+      if (attr === "title") {
+        // Native title tooltips are delayed and ignore the custom placement;
+        // move them to the same data-tip system used by every other hover.
+        originals.push(() => { el.dataset.tip = t(value); el.removeAttribute("title"); });
+      } else {
+        originals.push(() => el.setAttribute(attr, t(value)));
+      }
     }
   }
+  function adoptTitles(root) {
+    if (!root || root.nodeType !== 1) return;
+    const nodes = [];
+    if (root.hasAttribute("title")) nodes.push(root);
+    if (root.querySelectorAll) nodes.push(...root.querySelectorAll("[title]"));
+    for (const el of nodes) {
+      const value = el.getAttribute("title");
+      if (value) {
+        if (!el.dataset.tip) el.dataset.tip = value;
+        el.removeAttribute("title");
+      }
+    }
+  }
+  adoptTitles(document.documentElement);
   function apply(code) {
     select.value = ["system","zh_CN","zh_TW","en"].includes(code) ? code : "zh_CN";
     language = select.value;
@@ -66,6 +87,15 @@ function createInterface({$, esc}) {
     let initial;
     try { initial = localStorage.getItem(key); } catch { /* Private browsing. */ }
     apply(initial);
+    const titleObserver = new MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === "attributes") adoptTitles(record.target);
+        else for (const node of record.addedNodes) adoptTitles(node);
+      }
+    });
+    titleObserver.observe(document.documentElement, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ["title"],
+    });
     const update = () => { apply(select.value); onChange(); };
     select.onchange = () => {
       try { localStorage.setItem(key, select.value); } catch { /* This session still works. */ }
@@ -97,9 +127,11 @@ function createInterface({$, esc}) {
     });
     return `<span class="mod-icons">${icons.join("")}</span>`;
   }
-  function searchText(p) {
-    const mods = parts(p.mods).flatMap(code => [code, name(code), ...(catalog.mods?.[code] || [])]);
-    return [p.title, p.artist, p.version, p.beatmap_id, p.mods || "NM", p.platform, ...mods].join(" ").toLowerCase();
+  function searchText(p, {includeMods = true} = {}) {
+    const mods = includeMods
+      ? parts(p.mods).flatMap(code => [code, name(code), ...(catalog.mods?.[code] || [])])
+      : [];
+    return [p.title, p.artist, p.version, p.beatmap_id, p.platform, ...mods].join(" ").toLowerCase();
   }
   function difficultyColor(stops, rating) {
     const i = stops.findIndex(([x]) => x >= rating);
@@ -109,6 +141,18 @@ function createInterface({$, esc}) {
     const weight = ((rating - lo) * 100 / (hi - lo)).toFixed(2);
     return `color-mix(in srgb, ${a}, ${b} ${weight}%)`;
   }
+  const gradeFiles = {X: "X", XH: "XH", SH: "SH", S: "S", A: "A", B: "B", C: "C", D: "D", E: "E", F: "F"};
+  function grade(rank) {
+    const raw = String(rank || "").trim().toUpperCase();
+    const key = raw === "SS" ? "X" : raw;
+    const shown = ({X: "SS", XH: "SS", SH: "S"}[key]) || raw || "—";
+    if (gradeFiles[key]) {
+      const src = `/static/icons/grades/lazer-${gradeFiles[key]}.png`;
+      return `<img class="grade-icon" src="${src}" alt="${esc(shown)}" aria-label="${esc(shown)}">`;
+    }
+    return `<span class="grade-fallback">${esc(shown)}</span>`;
+  }
+
   function starBadge(value) {
     const sr = Number(value);
     if (value == null || !Number.isFinite(sr)) return "—";
@@ -134,25 +178,28 @@ function createInterface({$, esc}) {
     return lines.join("\n");
   }
 
-  function tagHtml(tag) {
+  function tagTip(tag, share) {
     const raw = String(tag || "").trim();
     const entry = catalog.tags?.[raw.toLowerCase()];
-    let label = raw, tip = raw;
-    if (entry) {
-      if (language === "en") tip = raw + "\n" + entry[2];
-      else {
-        label = t(entry[0]);
-        tip = `${label} · ${raw}\n${t(entry[1])}`;
-      }
-    }
-    return `<span class="tag-name" tabindex="0" aria-label="${esc(tip)}" data-tip="${esc(tip)}">${esc(label)}</span>`;
+    const percent = Number.isFinite(Number(share)) ? "\n" + Math.round(Number(share) * 100) + "%" : "";
+    if (!entry) return raw + percent;
+    if (language === "en") return raw + "\n" + entry[2] + percent;
+    // Display the original tag in every language; translate only the tooltip.
+    return `${raw} · ${t(entry[0])}\n${t(entry[1])}${percent}`;
+  }
+
+  function tagHtml(tag, share) {
+    const raw = String(tag || "").trim();
+    const tip = tagTip(raw, share);
+    return `<span class="tag-name" tabindex="0" aria-label="${esc(tip)}" data-tip="${esc(tip)}">${esc(raw)}</span>`;
   }
 
   function tagBars(tags) {
     const max = Math.max(...tags.map(item => Number(item.share) || 0), .001);
     return tags.map(({tag, share}) => {
       const width = Math.max(2, Number(share) / max * 100);
-      return `<div class="tag-row">${tagHtml(tag)}
+      const tip = tagTip(tag, share);
+      return `<div class="tag-row" data-tip="${esc(tip)}">${tagHtml(tag, share)}
         <span class="tag-track"><span class="tag-fill" style="width:${width.toFixed(1)}%"></span></span>
         <span class="tag-value">${Math.round(share * 100)}%</span></div>`;
     }).join("");
@@ -162,10 +209,17 @@ function createInterface({$, esc}) {
   const tip = document.createElement("div");
   tip.className = "term-tip";
   tip.setAttribute("aria-hidden", "true");
+  const pointer = {x: 0, y: 0, seen: false};
   let anchor;
   function hideTip() { tip.remove(); anchor = null; }
   function showTip(node) {
     if (!node?.dataset.tip || node === anchor) return;
+    const shown = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+    const content = node.dataset.tip.replace(/\s+/g, " ").trim();
+    if (shown && shown === content) {
+      hideTip();
+      return;
+    }
     anchor = node;
     tip.textContent = node.dataset.tip;
     (node.closest("dialog") || document.body).append(tip);
@@ -197,19 +251,35 @@ function createInterface({$, esc}) {
       return;
     }
     const {width, height} = tip.getBoundingClientRect();
-    const x = box.left + (box.width - width) / 2;
-    const above = box.top - height - 8;
-    const y = above >= 8 ? above : box.bottom + 8;
+    // Prefer the upper-right of the pointer; flip only when the viewport
+    // would clip the tooltip. Keyboard focus uses the element as fallback.
+    const anchorX = pointer.seen ? pointer.x : box.left + box.width / 2;
+    const anchorY = pointer.seen ? pointer.y : box.top + 6;
+    let x = anchorX + 14;
+    let y = anchorY - height - 10;
+    if (x + width > window.innerWidth - 8) x = anchorX - width - 14;
+    if (y < 8) y = anchorY + 16;
     tip.style.left = Math.max(8, Math.min(x, window.innerWidth - width - 8)) + "px";
     tip.style.top = Math.max(8, Math.min(y, window.innerHeight - height - 8)) + "px";
   }
   for (const event of ["pointerover", "focusin", "click"]) {
     document.addEventListener(event, e => {
+      if (typeof e.clientX === "number" && typeof e.clientY === "number") {
+        pointer.x = e.clientX;
+        pointer.y = e.clientY;
+        pointer.seen = true;
+      }
       const node = e.target.closest?.("[data-tip]");
       if (node) showTip(node);
       else if (event === "click") hideTip();
     });
   }
+  document.addEventListener("pointermove", e => {
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    pointer.seen = true;
+    if (anchor) positionTip();
+  }, {passive: true});
   for (const event of ["pointerout","focusout"]) {
     document.addEventListener(event, e => {
       if (anchor?.contains(e.target) && !anchor.contains(e.relatedTarget)) hideTip();
@@ -221,5 +291,5 @@ function createInterface({$, esc}) {
   document.addEventListener("scroll", positionTip, true);
   document.addEventListener("close", hideTip, true);
   window.addEventListener("resize", hideTip);
-  return {init, t, parts, name, modIconsHtml, searchText, starBadge, tagBars, updatePpTip, hideTip, language: () => language};
+  return {init, t, parts, name, modIconsHtml, searchText, starBadge, grade, tagBars, updatePpTip, hideTip, language: () => language};
 }

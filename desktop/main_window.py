@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from html import escape
 
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QKeySequence,
@@ -247,12 +247,6 @@ class MainWindow(QMainWindow):
         self.nav_more = self._button("更多 ▼", self._nav_menu, "topbarButton")
         self.nav_more.setCheckable(True)
         nav_row.addWidget(self.nav_more)
-        nav_row.addSpacing(6)
-        self.filter_button = QPushButton(tr("筛选成绩"))
-        self.filter_button.setProperty("role", "primarySmall")
-        self.filter_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.filter_button.clicked.connect(self._open_mod_filter)
-        nav_row.addWidget(self.filter_button)
         self._sections_ready = False
         self.nav.hide()
         bar.insertWidget(2, self.nav)
@@ -828,14 +822,14 @@ class MainWindow(QMainWindow):
             return
         self._analyze_api(username)
 
-    def _analyze_api(self, username: str) -> None:
+    def _analyze_api(self, username: str, *, refresh: bool = False) -> None:
         self._set_home_hint("")
         is_demo = username.lower() in {"demo", "demo_player"}
         key = "demo" if is_demo else "api:" + username.casefold()
         if key in self._jobs:
             self._open_task(self._jobs[key])
             return
-        retry = partial(self._analyze_api, username)
+        retry = partial(self._analyze_api, username, refresh=True)
         if not is_demo and not self.api.api_configured:
             self._show_home()
             self._set_home_hint("搜索这位玩家需要先绑定 osu! API。", retry)
@@ -843,9 +837,20 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            started = self.api.start_analysis(username, demo=is_demo, refresh=True)
+            started = self.api.start_analysis(username, demo=is_demo, refresh=refresh)
         except Exception as exc:
             self._show_error(str(exc), retry=retry, settings=not is_demo)
+            return
+
+        if started.get("status") == "cached":
+            try:
+                payload = self.api.player_payload(
+                    "demo_player" if is_demo else str(started.get("user_id") or username)
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._show_error(str(exc), retry=retry, settings=not is_demo)
+                return
+            self._render_dashboard(payload)
             return
 
         def load(job: dict) -> dict:
@@ -869,7 +874,9 @@ class MainWindow(QMainWindow):
         player = str(player_id) if player_id is not None else None
         try:
             plan = self.api.local_plan(mode, player)
-            if not force and plan["fresh"]:
+            # Cached local results are always preferred.  Only the explicit
+            # refresh action (force=True) rescans Realm/stable and recomputes.
+            if not force and plan["cached"]:
                 self._read_local(mode, player)
                 return
             cache = partial(self._read_local, mode, player) if plan["cached"] else None
@@ -907,7 +914,7 @@ class MainWindow(QMainWindow):
         if self.current_kind == "local":
             self._load_local(self.local_mode, self.local_player, force=True)
         elif self.current_user:
-            self._analyze_api(self.current_user)
+            self._analyze_api(self.current_user, refresh=True)
 
     def _read_local(self, mode: str, player) -> None:
         try:
@@ -970,7 +977,7 @@ class MainWindow(QMainWindow):
     def _fit_nav(self):
         # Measure translated labels and keep important destinations within reach.
         controls = (self.brand_button, self.theme_button, self.language_button,
-                    self.settings_button, self.close_button, self.filter_button)
+                    self.settings_button, self.close_button)
         budget = self.width() - sum(w.sizeHint().width() for w in controls) - 126
         available = [
             key for key in self.nav_buttons
@@ -1250,53 +1257,73 @@ class MainWindow(QMainWindow):
             row.setSpacing(26)
             chart = widgets.RadarChart()
             chart.set_data(skills)
-            chart.setFixedSize(246, 204)
-            row.addWidget(chart)
-            axes = QGridLayout()
-            axes.setHorizontalSpacing(18)
-            axes.setColumnStretch(0, 1)
-            axes.setVerticalSpacing(10)
-            for i, (axis, color) in enumerate(profile.colors().items()):
-                name = label(profile.AXIS_LABELS[axis], role="skillAxis")
-                name.setStyleSheet(f"color:{color}")
-                axes.addWidget(name, i, 0)
-                value = (skills.get("shares") or {}).get(axis, 0)
-                axes.addWidget(label(f"{value*100:.2f}%", role="numeric"), i, 1)
-                amount = fmt_pp((skills.get("pp") or {}).get(axis))
-                axes.addWidget(label(amount + " pp", role="legend"), i, 2, Qt.AlignmentFlag.AlignRight)
-            row.addLayout(axes, 4)
-            totals = QGridLayout()
-            totals.setHorizontalSpacing(10)
-            totals.setColumnStretch(0, 1)
-            for i, (key, val) in enumerate((
-                ("加权成绩", career.get("pp_recomputed")),
-                ("ACC PP", skills.get("accuracy_pp")),
-                ("Bonus", skills.get("bonus_pp")),
-                ("重算 pp", career.get("pp_total_estimate")),
-            )):
-                totals.addWidget(label(key, role="legend"), i, 0)
-                amount = label(fmt_pp(val) + " pp", role="skillPct")
-                if i == 3:
-                    amount.setStyleSheet(f"color:{theme.ACCENT}; font-size:18px; font-weight:700")
-                totals.addWidget(amount, i, 1, Qt.AlignmentFlag.AlignRight)
-            row.addLayout(totals, 3)
+            chart.setFixedSize(480, 340)
+            row.addWidget(chart, 0, Qt.AlignmentFlag.AlignTop)
+
+            data = QVBoxLayout()
+            data.setSpacing(7)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(18)
+            grid.setColumnStretch(0, 1)
+            grid.setVerticalSpacing(7)
+            shares = skills.get("shares") or {}
+            pps = skills.get("pp") or {}
+            for line, (axis, color) in enumerate(profile.colors().items()):
+                share = float(shares.get(axis) or 0.0) * 100
+                left = label(
+                    f"{tr(profile.AXIS_LABELS[axis])}-{share:.2f}%",
+                    role="skillPct",
+                )
+                left.setStyleSheet(f"color:{color};")
+                grid.addWidget(left, line, 0)
+                amount = pps.get(axis)
+                grid.addWidget(
+                    label("—" if amount is None else f"{fmt_pp(amount)} pp", role="skillPct"),
+                    line,
+                    1,
+                    Qt.AlignmentFlag.AlignRight,
+                )
+            for line, (text, amount) in enumerate(
+                (
+                    ("ACC", skills.get("accuracy_pp")),
+                    ("Bonus", skills.get("bonus_pp")),
+                ),
+                start=3,
+            ):
+                grid.addWidget(label(text, role="skillPct"), line, 0)
+                grid.addWidget(
+                    label("—" if amount is None else f"{fmt_pp(amount)} pp", role="skillPct"),
+                    line,
+                    1,
+                    Qt.AlignmentFlag.AlignRight,
+                )
+            data.addLayout(grid)
+
+            sr_row = QHBoxLayout()
+            sr_row.setSpacing(8)
+            sr_row.addWidget(label("最高 SR", role="legend"))
+            sr_row.addWidget(label(str(career.get("max_sr") or "—") + "★", role="skillPct"))
+            sr_row.addSpacing(18)
+            sr_row.addWidget(label("Top 20 平均 SR", role="legend"))
+            sr_row.addWidget(label(str(career.get("avg_top_sr") or "—") + "★", role="skillPct"))
+            sr_row.addStretch(1)
+            data.addLayout(sr_row)
+            data.addStretch(1)
+            data.addWidget(
+                label(
+                    tr(
+                        "按 {n} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。",
+                        n=skills.get("sample", 0),
+                    ),
+                    role="muted",
+                    wrap=True,
+                )
+            )
+            row.addLayout(data, 1)
             body.addLayout(row)
-            body.addWidget(label(tr("按 {n} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。",
-                                    n=skills.get("sample", 0)), role="muted", wrap=True))
         else:
             body.addWidget(label("三维分量数据不可用（缺少 pp 分量）。", role="muted"))
-        extra = QHBoxLayout()
-        for title, text in (
-            ("游玩次数", fmt_int(career.get("play_count_total") or career.get("play_count"))),
-            ("最高单曲 pp", fmt_pp(career.get("top_play_pp"))),
-            ("最高 SR", str(career.get("max_sr") or "—") + "★"),
-            ("Top 20 平均 SR", str(career.get("avg_top_sr") or "—") + "★"),
-        ):
-            extra.addWidget(label(title, role="muted"))
-            extra.addWidget(label(text, role="skillPct"))
-            extra.addStretch()
-        body.addSpacing(7)
-        body.addLayout(extra)
         return frame
 
     def _build_mods_card(self, payload: dict) -> QWidget:
@@ -1347,10 +1374,10 @@ class MainWindow(QMainWindow):
         return frame
 
     def _build_tags_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("Top 200 谱面标签")
+        frame, body = widgets.card("Top 200 成绩玩家标签统计")
         total = int(payload.get("tag_total") or 0)
         tagged = int(payload.get("tag_sample") or 0)
-        base = int(payload.get("tag_base") or total or 0)
+        base = tagged or int(payload.get("tag_base") or total or 0)
         rows = []
         for item in payload.get("tag_frequencies") or []:
             count = item.get("count")
@@ -1365,7 +1392,7 @@ class MainWindow(QMainWindow):
         body.addWidget(
             label(
                 tr(
-                    "共 {total} 张谱面，{tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。",
+                    "共 {total} 张谱面，{tagged} 张有标签。占比按有标签的谱面计算。悬停查看原文和含义。",
                     total=fmt_int(total),
                     tagged=fmt_int(tagged),
                 ),
@@ -1463,17 +1490,18 @@ class MainWindow(QMainWindow):
             ("谱面", widgets.ScoreTable.MIN_TITLE_WIDTH, None),
             ("平台", 56, None),
             ("SR", 62, "sr"),
-            ("Mods", 85, None),
-            ("Acc", 70, "acc"),
+            ("评分", 48, None),
+            ("Mods", 78, None),
+            ("Acc", 64, "acc"),
             ("总 pp", 70, "pp"),
-            ("Aim pp", 58, "pp_aim"),
-            ("Speed pp", 70, "pp_speed"),
+            ("Aim pp", 54, "pp_aim"),
+            ("Speed pp", 66, "pp_speed"),
             ("Reading pp", 82, "pp_reading"),
-            ("Acc pp", 57, "pp_accuracy"),
+            ("Acc pp", 52, "pp_accuracy"),
             ("IF FC pp", 68, "pp_fc"),
-            ("Combo", 92, "combo"),
+            ("Combo", 82, "combo"),
             ("Miss", 48, "miss"),
-            ("日期", 86, "date"),
+            ("日期", 82, "date"),
         ]
 
     @staticmethod
@@ -1530,11 +1558,11 @@ class MainWindow(QMainWindow):
             mod_kind = "nm" if mods == "NM" else "dt" if ("DT" in mods or "NC" in mods) else "default"
             for column, kind, text in (
                 (2, "lazer" if platform == "lazer" else "stable", platform),
-                (4, mod_kind, mods),
+                (5, mod_kind, mods),
             ):
                 pill_item = QTableWidgetItem(text)
                 pill_item.setData(ROLE, kind)
-                if column == 4:
+                if column == 5:
                     pill_item.setToolTip(widgets.mod_text(text))
                     pill_item.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
                 pill_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -1563,7 +1591,7 @@ class MainWindow(QMainWindow):
 
             search = " ".join((
                 str(play.get("title") or ""), str(play.get("artist") or ""),
-                str(play.get("version") or ""), str(map_id), mods, platform, widgets.mod_text(mods),
+                str(play.get("version") or ""), str(map_id), platform,
             )).casefold()
             rank = widgets.RankItem(play["position"], search)
             rank.setData(ROLE, map_id)
@@ -1573,16 +1601,16 @@ class MainWindow(QMainWindow):
             sr_item.setData(ROLE, float(sr) if sr is not None else None)
             sr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             table.setItem(row_index, 3, sr_item)
+            table.setItem(row_index, 4, widgets.grade_item(play.get("rank")))
             acc = play.get("acc")
             acc_color = theme.GREEN if (acc or 0) >= 99 else theme.YELLOW if (acc or 0) >= 97 else None
             table.setItem(
                 row_index,
-                5,
+                6,
                 item(f"{float(acc):.2f}%" if acc is not None else "—", color=acc_color),
             )
-            breakdown = widgets.score_pp_tip(play)
             for column, key in enumerate(
-                ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), start=6
+                ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), start=7
             ):
                 value = play.get(key)
                 if key == "pp" and value is None:
@@ -1592,7 +1620,6 @@ class MainWindow(QMainWindow):
                     color=theme.PINK_SOFT if key in ("pp", "pp_fc") else None,
                     bold=key == "pp",
                 )
-                cell.setToolTip(breakdown)
                 table.setItem(row_index, column, cell)
             combo = play.get("combo")
             combo_text = fmt_int(combo)
@@ -1601,14 +1628,14 @@ class MainWindow(QMainWindow):
             # Five-digit combos fit if we omit grouping marks in the cell.
             combo_cell = item(combo_text.replace(",", "") if len(combo_text) > 11 else combo_text)
             combo_cell.setToolTip(combo_text)
-            table.setItem(row_index, 12, combo_cell)
+            table.setItem(row_index, 13, combo_cell)
             miss = play.get("miss")
             table.setItem(
                 row_index,
-                13,
+                14,
                 item(fmt_int(miss), color=theme.RED if miss else None, bold=bool(miss)),
             )
-            table.setItem(row_index, 14, item(fmt_date(play.get("ended_at"))))
+            table.setItem(row_index, 15, item(fmt_date(play.get("ended_at"))))
 
     def _make_table(
         self,
@@ -1700,20 +1727,25 @@ class MainWindow(QMainWindow):
     def _apply_columns(self) -> None:
         expanded = self._full_columns()
         columns = self._top_columns()
+        by_key = {key: i for i, (_, _, key) in enumerate(columns) if key}
         hidden = set()
         if not expanded:
             # Keep IF FC on medium displays. Respect an explicit compact choice
             # and never hide the column that explains the ordering.
-            hidden = {i for i in range(7, 11) if columns[i][2] != self._sort_key}
+            hidden = {
+                by_key[key]
+                for key in ("pp_aim", "pp_speed", "pp_reading", "pp_accuracy")
+                if key != self._sort_key
+            }
             available = self.top_table.viewport().width()
             required = sum(w for i, (_, w, _) in enumerate(columns) if i not in hidden)
-            for i in (11, 12, 14):
-                _, width, key = columns[i]
+            for key in ("pp_fc", "combo", "date"):
+                index = by_key[key]
                 if key == self._sort_key:
                     continue
-                if required > available or (i == 11 and self._expanded_columns is False):
-                    hidden.add(i)
-                    required -= width
+                if required > available or (key == "pp_fc" and self._expanded_columns is False):
+                    hidden.add(index)
+                    required -= columns[index][1]
         for index in range(len(columns)):
             if self.top_table.isColumnHidden(index) != (index in hidden):
                 self.top_table.setColumnHidden(index, index in hidden)
@@ -1727,16 +1759,18 @@ class MainWindow(QMainWindow):
         self.map_count = label("", role="muted")
         self.map_search = QLineEdit()
         self.map_search.setMinimumWidth(310)
-        self.map_search.setPlaceholderText(tr("搜索谱面、曲师、难度或 Mods") + "  ·  Ctrl+F")
-        self.map_search.setAccessibleName(tr("搜索谱面、曲师、难度或 Mods"))
+        self.map_search.setPlaceholderText(tr("搜索谱面、曲师或难度名"))
+        self.map_search.setAccessibleName(tr("搜索谱面、曲师或难度名"))
         self.map_search.setClearButtonEnabled(True)
         self.map_search.setText(self._table_query)
         self.map_search.textChanged.connect(self._filter_maps)
         row.addWidget(self.map_count)
         row.addWidget(self.map_search)
         self.columns_button = self._button("全部列", self._toggle_columns, "topbarButton")
-        self.columns_button.setToolTip(tr("显示或隐藏各项 pp 和 IF FC"))
         row.addWidget(self.columns_button)
+        self.filter_button = self._button("筛选成绩", self._open_mod_filter, "primarySmall")
+        self.filter_button.setText(tr("编辑筛选") if self.filter_result else tr("筛选成绩"))
+        row.addWidget(self.filter_button)
         frame, body = widgets.card("Top 200 成绩", right=search)
         self.map_empty = label("没有匹配的成绩，请尝试其他关键词。", role="warn")
         body.addWidget(self.map_empty)
@@ -1748,23 +1782,26 @@ class MainWindow(QMainWindow):
         )
         for i, (name, _, _) in enumerate(self._top_columns()):
             header = table.horizontalHeaderItem(i)
-            if i >= 5:
+            if i >= 6:
                 header.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            elif i in (1, 4):
+            elif i in (1, 5):
                 header.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            header.setToolTip(tr("IF FC 总 pp" if name == "IF FC pp" else name))
+            elif i in (0, 2, 3, 4):
+                header.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            # Header tooltips used to repeat the header text; omit them.
         table.viewportWidthChanged.connect(self._apply_columns)
         table.horizontalHeader().setSectionsClickable(True)
         table.horizontalHeader().sectionClicked.connect(self._on_top_header_click)
         pill_delegate = widgets.PillDelegate(table)
         table.setItemDelegateForColumn(2, pill_delegate)
-        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
+        table.setItemDelegateForColumn(5, widgets.ModDelegate(table))
         table.setItemDelegateForColumn(3, widgets.StarRatingDelegate(table))
+        table.setIconSize(QSize(40, 20))
         self._refresh_top_table()
         body.addWidget(table)
         body.addWidget(
             label(
-                "悬停总 pp 查看各项明细。四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。",
+                "四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。",
                 role="tiny",
                 wrap=True,
             )
@@ -1852,6 +1889,7 @@ class MainWindow(QMainWindow):
             ("谱面", 300, None),
             ("平台", 72, None),
             ("SR", 62, None),
+            ("评分", 48, None),
             ("Mods", 112, None),
             ("Acc", 74, None),
             ("pp", 80, None),
@@ -1862,7 +1900,9 @@ class MainWindow(QMainWindow):
         table = self._make_table(columns, height=min(410, 54 + 46 * len(rows)), header_bg=theme.TABLE_HEAD)
         delegate = widgets.PillDelegate(table)
         table.setItemDelegateForColumn(2, delegate)
-        table.setItemDelegateForColumn(4, widgets.ModDelegate(table))
+        table.setItemDelegateForColumn(3, widgets.StarRatingDelegate(table))
+        table.setItemDelegateForColumn(5, widgets.ModDelegate(table))
+        table.setIconSize(QSize(40, 20))
         table.setRowCount(len(rows))
         for row_index, play in enumerate(rows):
             table.setRowHeight(row_index, 46)
@@ -1890,11 +1930,11 @@ class MainWindow(QMainWindow):
             mod_kind = "nm" if mods == "NM" else "dt" if ("DT" in mods or "NC" in mods) else "default"
             for column, kind, text in (
                 (2, "lazer" if platform == "lazer" else "stable", platform),
-                (4, mod_kind, mods),
+                (5, mod_kind, mods),
             ):
                 badge = QTableWidgetItem(text)
                 badge.setData(ROLE, kind)
-                if column == 4:
+                if column == 5:
                     badge.setToolTip(widgets.mod_text(text))
                     badge.setData(Qt.ItemDataRole.AccessibleTextRole, widgets.mod_text(text))
                 badge.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -1910,15 +1950,18 @@ class MainWindow(QMainWindow):
 
             table.setItem(row_index, 0, item(str(play.get("position") or row_index + 1), align=Qt.AlignmentFlag.AlignCenter))
             sr = play.get("sr")
-            table.setItem(row_index, 3, item(f"{float(sr):.2f}★" if sr is not None else "—"))
+            sr_item = item(f"{float(sr):.2f}★" if sr is not None else "—")
+            sr_item.setData(ROLE, float(sr) if sr is not None else None)
+            table.setItem(row_index, 3, sr_item)
+            table.setItem(row_index, 4, widgets.grade_item(play.get("rank")))
             acc = play.get("acc")
             acc_color = theme.GREEN if (acc or 0) >= 99 else theme.YELLOW if (acc or 0) >= 97 else None
             table.setItem(
-                row_index, 5, item(f"{float(acc):.2f}%" if acc is not None else "—", color=acc_color)
+                row_index, 6, item(f"{float(acc):.2f}%" if acc is not None else "—", color=acc_color)
             )
-            table.setItem(row_index, 6, item(fmt_pp(play.get("pp")), color=theme.PINK_SOFT))
-            table.setItem(row_index, 7, item(f"{round(float(play.get('weight') or 0) * 100)}%"))
-            table.setItem(row_index, 8, item(fmt_date(play.get("ended_at"))))
+            table.setItem(row_index, 7, item(fmt_pp(play.get("pp")), color=theme.PINK_SOFT))
+            table.setItem(row_index, 8, item(f"{round(float(play.get('weight') or 0) * 100)}%"))
+            table.setItem(row_index, 9, item(fmt_date(play.get("ended_at"))))
         return table
 
     def _build_reconcile_card(self, payload: dict) -> QWidget | None:
@@ -2019,9 +2062,12 @@ class MainWindow(QMainWindow):
             self.dash_scroll.verticalScrollBar().setValue(self.filter_card.y() - 12)
 
     def _update_filter_button(self) -> None:
+        if getattr(self, "filter_button", None) is None:
+            return
         text = tr("编辑筛选") if self.filter_result else tr("筛选成绩")
         self.filter_button.setText(text)
         if self._sections_ready:
+            # The nav's "筛选结果" destination is still managed by _fit_nav.
             self._fit_nav()
 
     def _remove_filter_card(self) -> None:

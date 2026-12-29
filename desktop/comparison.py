@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QTextBrowser,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -21,6 +20,7 @@ from app.comparison import ComparisonRequest
 from app.services import ServiceError
 from desktop import theme
 from desktop.i18n import t as tr
+from desktop.tooltip import hide_tip, show_tip
 from desktop.profile import AXIS_LABELS, action, colors, tabs
 from desktop.widgets import MenuPicker, fmt_pp, label
 
@@ -38,6 +38,15 @@ MESSAGES = {
     "no_rank": "暂无全球排名，可以切换到指定玩家。",
     "cancelled": "已停止对比。",
 }
+
+
+def _relation_color(value: float, reference: float) -> str:
+    """Greater = red, lower = green, equal = yellow (comparison convention)."""
+    if value > reference + 0.005:
+        return theme.RED
+    if value < reference - 0.005:
+        return theme.GREEN
+    return theme.YELLOW
 
 
 def plain(text="", role="muted", wrap=True):
@@ -107,13 +116,13 @@ class Distribution(QWidget):
             count = tr("{n} 人", n=self.counts[i])
             sign = "≤" if i == len(self.counts) - 1 else "<"
             text = f"{a:,.2f} ≤ {tr(AXIS_LABELS[self.row['axis']])} {sign} {b:,.2f}{suffix}  ·  {count}"
-            QToolTip.showText(event.globalPosition().toPoint(), text, self)
+            show_tip(text, owner=self)
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         self.hover = -1
-        QToolTip.hideText()
+        hide_tip()
         self.update()
         super().leaveEvent(event)
 
@@ -510,6 +519,18 @@ class ComparisonPanel(QFrame):
                 value = plain(
                     text, "numeric" if j == 2 or (not group and j == 4) else "legend", wrap=False
                 )
+                color = None
+                if group and j == 2:
+                    color = _relation_color(row["base"], row["reference"])
+                elif not group:
+                    if j == 2:
+                        color = _relation_color(row["base"], row["reference"])
+                    elif j == 3:
+                        color = _relation_color(row["reference"], row["base"])
+                    elif j == 4:
+                        color = _relation_color(row["delta"], 0.0)
+                if color:
+                    value.setStyleSheet(f"color:{color};")
                 value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.figure.addWidget(value, i, j)
         if group:

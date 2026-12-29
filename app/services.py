@@ -63,7 +63,7 @@ def _refresh_tag_fields(payload: dict) -> dict:
     total, tagged, frequencies = tag_statistics(rows)
     payload["tag_total"] = total
     payload["tag_sample"] = tagged
-    payload["tag_base"] = total
+    payload["tag_base"] = tagged
     payload["tag_frequencies"] = frequencies
     return payload
 
@@ -123,6 +123,18 @@ def _split_csv(text: str | None) -> list[str]:
     return [item.strip() for item in str(text or "").split(",") if item.strip()]
 
 
+def _with_exact_ranks(plays: list[dict], payload: dict) -> list[dict]:
+    known = {}
+    for source in (payload.get("top_plays") or [], payload.get("score_index") or []):
+        for item in source:
+            if item.get("rank"):
+                known[str(item.get("score_id"))] = item["rank"]
+    return [
+        {**play, "rank": play.get("rank") or known.get(str(play.get("score_id")))}
+        for play in plays
+    ]
+
+
 def player_mod_filter(
     db: Database,
     user: str,
@@ -135,7 +147,7 @@ def player_mod_filter(
     include_list = _split_csv(include or mods)
     exclude_list = _split_csv(exclude)
     extended = payload.get("score_index") or []
-    plays = extended or (payload.get("top_plays") or [])
+    plays = _with_exact_ranks(extended or (payload.get("top_plays") or []), payload)
     result = mod_filter.compute(
         plays,
         include_list,
@@ -260,7 +272,7 @@ def local_mod_filter(
     include_list = _split_csv(include or mods)
     exclude_list = _split_csv(exclude)
     full_plays = local_plays(mode, player)
-    plays = full_plays or (payload.get("top_plays") or [])
+    plays = _with_exact_ranks(full_plays or (payload.get("top_plays") or []), payload)
     result = mod_filter.compute(
         plays,
         include_list,

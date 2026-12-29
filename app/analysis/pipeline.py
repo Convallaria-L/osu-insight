@@ -38,11 +38,11 @@ def mod_combination_name(row: dict[str, Any]) -> str:
 
 
 def tag_statistics(rows: list[dict[str, Any]]) -> tuple[int, int, list[dict[str, Any]]]:
-    """Top-200 tag frequencies with the denominator being ALL top maps.
+    """Top-200 tag frequencies with the denominator being tagged maps only.
 
-    A map contributes each tag at most once; maps without related_tags still
-    count in the denominator.  Example: three maps (tag1, tag1+tag2, no tags)
-    gives tag1 = 2/3, tag2 = 1/3.
+    A map contributes each tag at most once.  Maps without related_tags do not
+    count in the share denominator.  Example: three maps (tag1, tag1+tag2, no
+    tags) gives tag1 = 2/2, tag2 = 1/2.
 
     Returns (total_maps, tagged_maps, frequencies).
     """
@@ -66,7 +66,7 @@ def tag_statistics(rows: list[dict[str, Any]]) -> tuple[int, int, list[dict[str,
             {
                 "tag": tag,
                 "count": count,
-                "share": round(count / total_maps, 3),
+                "share": round(count / tagged_maps, 3) if tagged_maps else 0.0,
             }
             for tag, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]
         ]
@@ -335,7 +335,7 @@ def analyze(
         if bundle.source in {"local-lazer", "local"}
         else [],
         "tag_sample": tag_sample,
-        "tag_base": tag_total,
+        "tag_base": tag_sample,
         "tag_total": tag_total,
         "available_mods": mod_available_mods(valid),
         "pool_platforms": mod_available_platforms(valid),
@@ -354,6 +354,7 @@ def analyze(
                 "combo": row["combo"],
                 "max_combo": row["max_combo"],
                 "miss": row["miss"],
+                "rank": row["rank_letter"],
                 "ended_at": row["ended_at"],
                 "platform": row.get("platform") or ("lazer" if row["is_lazer"] else "stable"),
             }

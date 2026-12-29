@@ -116,7 +116,7 @@ class LocalApi:
         self._threads.append(thread)
         thread.start()
 
-    def start_analysis(self, user: str, *, demo: bool = False, refresh: bool = True) -> dict:
+    def start_analysis(self, user: str, *, demo: bool = False, refresh: bool = False) -> dict:
         is_demo = demo or user.lower() in {"demo", "demo_player"}
         if not is_demo and not self.api_configured:
             raise ServiceError(

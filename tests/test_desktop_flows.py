@@ -145,6 +145,27 @@ def submit(win, user):
     QTest.keyClick(win.user_input, Qt.Key.Key_Return)
 
 
+def test_api_search_reads_cache_and_refresh_records_new_analysis(window):
+    win = window
+    win.api.api_configured = True
+    calls = []
+
+    def start(name, *, demo, refresh):
+        calls.append((name, refresh))
+        if not refresh:
+            return {"job_id": None, "status": "cached", "user_id": "Alice"}
+        return win.api.submit((name, demo))
+
+    win.api.start_analysis = start
+    win._analyze_api("Alice")
+    assert calls == [("Alice", False)]
+    assert win.stack.currentWidget() is win.dashboard_page
+    assert win.current_user == "Alice"
+    win._refresh_current()
+    assert calls == [("Alice", False), ("Alice", True)]
+    assert win.stack.currentWidget() is win.loading_page
+
+
 def show_demo(win):
     win.demo_button.click()
     win.api.jobs["1"] = {"status": "done"}
@@ -269,11 +290,19 @@ def test_pointer_sort_search_rank_and_keyboard_round_trip(window):
     win = window
     show_demo(win)
     assert win.isActiveWindow()
+    # The filter action belongs to the Top 200 card, and the table search only
+    # covers map/artist/difficulty metadata (not mods).
+    assert win.map_search.placeholderText() == "搜索谱面、曲师或难度名"
+    assert not win.nav.isAncestorOf(win.filter_button)
+    assert win.filter_button.isVisible()
+    win.map_search.setText("HD")
+    assert win.map_count.text() == "0 / 32"
+    win.map_search.clear()
     QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
     QTest.qWait(30)
     assert win.map_search.hasFocus()
     header = win.top_table.horizontalHeader()
-    x = header.sectionViewportPosition(6) + header.sectionSize(6) // 2
+    x = header.sectionViewportPosition(7) + header.sectionSize(7) // 2
     point = header.viewport().rect().center()
     point.setX(x)
     QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=point)
@@ -289,7 +318,7 @@ def test_pointer_sort_search_rank_and_keyboard_round_trip(window):
     win.map_search.setText("QUAver Crescendo")
     assert win.map_count.text() == "4 / 32"
     win.columns_button.click()
-    assert not win.top_table.isColumnHidden(10)
+    assert not win.top_table.isColumnHidden(11)
     QTest.keyClick(win, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier)
     assert win.stack.currentWidget() is win.home_page
     win.activity_buttons["previous"].click()
@@ -437,6 +466,9 @@ def test_new_folder_ignores_old_player_and_reloads_index(window):
     window.api.players = [{"id": 7, "username": "Old"}]
     window.api.local_plan = lambda *_: dict(fresh=False, cached=True, rescan=True, problem=None)
     window.local_button.click()
+    # A stale cache is shown as-is; only the explicit refresh rescans.
+    assert window.api.submitted == []
+    window._refresh_current()
     assert window.api.submitted == [("local", None)]
     window.api.players = [{"id": 9, "username": "New"}]
     window.api.jobs["1"] = {"status": "done"}
@@ -448,7 +480,7 @@ def test_sort_moves_existing_links_and_resizes_columns(window):
     win = window
     win.resize(900, 610)
     show_demo(win)
-    assert win.top_table.isColumnHidden(10)
+    assert win.top_table.isColumnHidden(11)
     assert win.top_table.horizontalScrollBar().maximum() == 0
     links = {
         win.top_table.item(i, 0).text(): win.top_table.cellWidget(i, 1)
@@ -459,15 +491,60 @@ def test_sort_moves_existing_links_and_resizes_columns(window):
     for i, row in enumerate(win._sorted_top_plays()):
         cell = win.top_table.cellWidget(i, 1)
         assert cell is links[str(row["position"])]
-        assert row["title"] in cell.findChild(QLabel).toolTip()
+        assert not cell.findChild(QLabel).toolTip()
         assert win.top_table.isRowHidden(i) == ("quaver" not in win._map_index[i])
     win.resize(1500, 800)
     QTest.qWait(30)
-    assert not win.top_table.isColumnHidden(10)
-    win._on_top_header_click(10)
+    assert not win.top_table.isColumnHidden(11)
+    win._on_top_header_click(11)
     win.columns_button.click()
-    assert win.top_table.isColumnHidden(11)
-    assert not win.top_table.isColumnHidden(10)
+    assert win.top_table.isColumnHidden(12)
+    assert not win.top_table.isColumnHidden(11)
+
+
+def test_filter_result_table_shows_official_sr_and_grade(window, analysis):
+    from desktop import widgets
+
+    table = window._make_filter_table({"top_plays": analysis["top_plays"][:2]})
+    assert table.horizontalHeaderItem(3).text() == "SR"
+    assert table.horizontalHeaderItem(4).text() == "评分"
+    assert isinstance(table.itemDelegateForColumn(3), widgets.StarRatingDelegate)
+    assert table.item(0, 3).data(Qt.ItemDataRole.UserRole) is not None
+    assert not table.item(0, 4).icon().isNull()
+
+
+def test_comparison_relation_colors_and_api_profile_links(window, analysis, monkeypatch):
+    from desktop import profile, theme, widgets
+    from desktop.artwork import Portrait
+    from desktop.comparison import _relation_color
+
+    assert _relation_color(2.0, 1.0) == theme.RED
+    assert _relation_color(1.0, 2.0) == theme.GREEN
+    assert _relation_color(1.0, 1.0) == theme.YELLOW
+
+    sample = deepcopy(analysis)
+    sample["meta"].update(demo=False, local=False, source="api")
+    sample["user"].update(id=42)
+    opened = []
+
+    class Desktop:
+        @staticmethod
+        def openUrl(url):
+            opened.append(url.toString())
+            return True
+
+    monkeypatch.setattr(profile, "QDesktopServices", Desktop)
+    hero = profile.hero(sample, "api", window.art_cache, None)
+    link = hero.findChild(widgets.LinkLabel)
+    portrait = hero.findChild(Portrait)
+    assert link is not None and portrait is not None
+    link.clicked.emit()
+    portrait.clicked.emit()
+    assert opened == ["https://osu.ppy.sh/users/42", "https://osu.ppy.sh/users/42"]
+
+    demo = profile.hero(analysis, "demo", window.art_cache, None)
+    assert demo.findChild(widgets.LinkLabel) is None
+    assert demo.findChild(Portrait).cursor().shape() == Qt.CursorShape.ArrowCursor
 
 
 def test_comparison_is_default_and_keeps_the_players_summary(window, analysis, tmp_path):
@@ -794,38 +871,38 @@ def test_top_plays_use_available_space_and_preserve_exact_values(window, analysi
     win.resize(1333, 945)
     show_demo(win)
     win._jump("top")
+    assert win.top_table.horizontalHeaderItem(4).text() in ("评分", "Grade")
+    assert not win.top_table.item(0, 4).icon().isNull()
+    assert not win.columns_button.toolTip()
     for width, language in ((1333, "zh_CN"), (1280, "en"), (1280, "zh_TW")):
         win.resize(width, 720)
         if i18n.current_language() != language:
             choose_language(win, language)
         QTest.qWait(40)
         table = win.top_table
-        assert [i for i in range(15) if table.isColumnHidden(i)] == []
+        assert [i for i in range(16) if table.isColumnHidden(i)] == []
         assert table.horizontalScrollBar().maximum() == 0
         assert table.columnWidth(1) >= 215
         play = analysis["top_plays"][0]
-        tip = table.item(0, 6).toolTip()
         for column, key in enumerate(
-            ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), 6
+            ("pp", "pp_aim", "pp_speed", "pp_reading", "pp_accuracy", "pp_fc"), 7
         ):
             assert table.item(0, column).text() == f"{play[key]:,.0f}"
-            assert f"{play[key]:,.2f}" in tip
-        assert table.item(0, 13).text() == "0"
-        assert table.item(0, 14).text() == play["ended_at"][:10]
+            assert not table.item(0, column).toolTip()
+        assert table.item(0, 14).text() == "0"
+        assert table.item(0, 15).text() == play["ended_at"][:10]
     win.resize(1040, 720)
     QTest.qWait(40)
-    assert table.isColumnHidden(10) and not table.isColumnHidden(11)
+    assert table.isColumnHidden(11) and not table.isColumnHidden(12)
     win.resize(900, 610)
     QTest.qWait(40)
-    assert table.isColumnHidden(11)
-    i, play = next((i, p) for i, p in enumerate(analysis["top_plays"]) if p["miss"])
-    assert f"{play['pp_fc'] - play['pp']:+,.2f}" in table.item(i, 6).toolTip()
+    assert table.isColumnHidden(12)
     assert table.horizontalScrollBar().maximum() == 0
     win.columns_button.click()
-    assert all(not table.isColumnHidden(i) for i in range(15))
-    win._on_top_header_click(9)
+    assert all(not table.isColumnHidden(i) for i in range(16))
+    win._on_top_header_click(10)
     win.columns_button.click()
-    assert not table.isColumnHidden(9) and table.isColumnHidden(11)
+    assert not table.isColumnHidden(10) and table.isColumnHidden(12)
     assert table.horizontalScrollBar().maximum() == 0
 
 
@@ -839,14 +916,13 @@ def test_top_plays_distinguish_zeros_from_missing_data(window, analysis):
     window.api.payload = sample
     show_demo(window)
     table = window.top_table
-    assert table.item(0, 12).text() == "0/111" and table.item(1, 12).text() == "42"
-    for col in (10, 13):
+    assert table.item(0, 13).text() == "0/111" and table.item(1, 13).text() == "42"
+    for col in (11, 14):
         assert table.item(0, col).text() == "—"
         assert table.item(1, col).text() == "0"
-    assert "IF FC" not in table.item(0, 6).toolTip()
-    assert "Acc pp" in table.item(1, 6).toolTip()
-    assert table.item(2, 12).text() == "10131/14265"
-    assert table.item(2, 12).toolTip() == "10,131/14,265"
+    assert all(not table.item(row, col).toolTip() for row in range(3) for col in range(7, 13))
+    assert table.item(2, 13).text() == "10131/14265"
+    assert table.item(2, 13).toolTip() == "10,131/14,265"
     title = table.cellWidget(2, 1).findChild(QLabel)
     assert "[Diff" in title.text() and "… " in title.text()
-    assert "&lt;literal&gt;" in title.toolTip() and "<literal>" in title.accessibleName()
+    assert not title.toolTip() and "<literal>" in title.accessibleName()

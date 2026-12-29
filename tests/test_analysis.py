@@ -466,7 +466,7 @@ def test_local_accuracy_uses_official_weighted_mean():
     assert result["career"]["accuracy_scope"] == "official-weighted"
     assert result["user"]["accuracy"] == pytest.approx(expected, abs=0.01)
 
-def test_tag_statistics_counts_untagged_maps_in_denominator():
+def test_tag_statistics_uses_tagged_maps_as_denominator():
     from app.analysis.pipeline import tag_statistics
 
     total, tagged, frequencies = tag_statistics(
@@ -480,9 +480,9 @@ def test_tag_statistics_counts_untagged_maps_in_denominator():
     assert tagged == 2
     lookup = {item["tag"]: item for item in frequencies}
     assert lookup["tag1"]["count"] == 2
-    assert lookup["tag1"]["share"] == round(2 / 3, 3)
+    assert lookup["tag1"]["share"] == 1.0
     assert lookup["tag2"]["count"] == 1
-    assert lookup["tag2"]["share"] == round(1 / 3, 3)
+    assert lookup["tag2"]["share"] == 0.5
 
 
 def test_mod_statistics_ignore_classic_mod():
@@ -511,8 +511,8 @@ def test_services_refresh_tag_fields_from_current_cache(monkeypatch):
     }
     services._refresh_tag_fields(payload)
     lookup = {item["tag"]: item for item in payload["tag_frequencies"]}
-    assert payload["tag_base"] == 3
+    assert payload["tag_base"] == 2
     assert payload["tag_sample"] == 2
-    assert lookup["tag1"]["share"] == round(2 / 3, 3)
-    assert lookup["tag2"]["share"] == round(1 / 3, 3)
+    assert lookup["tag1"]["share"] == 1.0
+    assert lookup["tag2"]["share"] == 0.5
 

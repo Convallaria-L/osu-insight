@@ -71,7 +71,7 @@
   }
 
   const ui = createInterface({$, esc});
-  const {t, modIconsHtml} = ui;
+  const {t, modIconsHtml, starBadge, grade} = ui;
   const profile = createProfile({
     $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps,
   });
@@ -459,7 +459,7 @@
   const playerHash = user => `#/player?user=${encodeURIComponent(user)}`;
   const localHash = (mode, player) => `#/local?mode=${mode}${player ? "&player=" + encodeURIComponent(player) : ""}`;
 
-  function analyze(name, refresh = true) {
+  function analyze(name, refresh = false) {
     const user = parsePlayer(name);
     const input = $("#user-input");
     if (!user) {
@@ -506,7 +506,7 @@
       if (player != null) params.set("player", player);
       if (!task.pollId) {
         const plan = await api(`/api/v1/local/plan?${params}`);
-        if (!force && plan.fresh) {
+        if (!force && plan.cached) {
           task.retry = () => analyzeLocal(true, mode, selected);
           return api(`/api/v1/local?${params}`);
         }
@@ -790,7 +790,8 @@
                 <div class="map-sub">${esc(play.artist)} · [${esc(play.version)}]</div>
               </td>
               <td><span class="pill ${platClass}">${esc(plat)}</span></td>
-              <td class="num">${play.sr != null ? Number(play.sr).toFixed(2) : "—"}★</td>
+              <td class="num">${starBadge(play.sr)}</td>
+              <td class="grade-cell">${grade(play.rank)}</td>
               <td>${modIconsHtml(play.mods)}</td>
               <td class="num ${accClass}">${play.acc != null ? Number(play.acc).toFixed(2) + "%" : "—"}</td>
               <td class="num pp-cell">${fmtPp(play.pp)}</td>
@@ -1022,11 +1023,14 @@
     const items = Object.entries(names).map(([axis, name]) => {
       const weight = skills.pp?.[axis];
       const value = weight == null ? "—" : fmtPp(weight) + " pp";
-      return `<div class="item ${axis}"><span>${name}</span>
-        <strong>${(shares[axis]*100).toFixed(2)}%</strong><span>${value}</span></div>`;
+      return `<div class="skill-row ${axis}">
+        <span class="skill-share" style="color:var(--${axis})">${name}-${(shares[axis]*100).toFixed(2)}%</span>
+        <strong>${value}</strong></div>`;
     });
-    items.push(`<div class="item extras"><span>${t("准确率分量")}</span>
-      <strong>${fmtPp(skills.accuracy_pp)} pp</strong></div>`);
+    items.push(`<div class="skill-row"><span class="skill-share">ACC</span>
+      <strong>${skills.accuracy_pp == null ? "—" : fmtPp(skills.accuracy_pp) + " pp"}</strong></div>`);
+    items.push(`<div class="skill-row"><span class="skill-share">Bonus</span>
+      <strong>${skills.bonus_pp == null ? "—" : fmtPp(skills.bonus_pp) + " pp"}</strong></div>`);
     legend.innerHTML = items.join("");
     note.textContent = t`按 ${skills.sample ?? "—"} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。` +
       (skills.proxy ? t("演示使用合成成绩。") : "");
@@ -1044,15 +1048,15 @@
 
     const total = Number(data.tag_total ?? tags.length);
     const tagged = Number(data.tag_sample ?? total);
-    // Denominator is ALL Top 200 maps; maps without tags still count.
-    const base = Number(data.tag_base ?? total) || 0;
+    // Denominator is maps that actually have tags.
+    const base = tagged;
     const rows = tags.map((item) => {
       const count = Number(item.count);
       const share = Number.isFinite(count) && base > 0 ? count / base : Number(item.share) || 0;
       return { tag: item.tag, share };
     });
     container.innerHTML = ui.tagBars(rows);
-    $("#tag-note").textContent = t`共 ${total} 张谱面，${tagged} 张有标签。占比按全部谱面计算。悬停查看原文和含义。`;
+    $("#tag-note").textContent = t`共 ${total} 张谱面，${tagged} 张有标签。占比按有标签的谱面计算。悬停查看原文和含义。`;
   }
 
   function rankHistoryPairs(data) {
@@ -1215,11 +1219,14 @@
 
       tip.textContent = `${xValue.toFixed(1)}${unit} · ${percentages[index].toFixed(1)}%`;
       tip.classList.remove("hidden");
-      const localX = event.clientX - rect.left;
-      const localY = event.clientY - rect.top;
       const tipWidth = tip.offsetWidth || 90;
-      tip.style.left = `${Math.min(Math.max(4, localX + 12), rect.width - tipWidth - 4)}px`;
-      tip.style.top = `${Math.max(4, localY - 28)}px`;
+      const tipHeight = tip.offsetHeight || 30;
+      let tipX = event.clientX + 14;
+      let tipY = event.clientY - tipHeight - 10;
+      if (tipX + tipWidth > window.innerWidth - 8) tipX = event.clientX - tipWidth - 14;
+      if (tipY < 8) tipY = event.clientY + 16;
+      tip.style.left = `${Math.max(8, Math.min(tipX, window.innerWidth - tipWidth - 8))}px`;
+      tip.style.top = `${Math.max(8, Math.min(tipY, window.innerHeight - tipHeight - 8))}px`;
     };
     container.onmouseleave = () => {
       tip.classList.add("hidden");
@@ -1235,14 +1242,16 @@
     }
     const max = Math.max(...items.map((item) => Number(item[valueKey]) || 0), 0.001);
     container.innerHTML = items
-      .map(
-        (item) => `
-        <div class="bar-row">
+      .map((item) => {
+        const modTip = ui.parts(item[labelKey]).map(code => ui.name(code)).join("\n") +
+          "\n" + Math.round((Number(item[valueKey]) || 0) * 100) + "%";
+        return `
+        <div class="bar-row" data-tip="${esc(modTip)}">
           <span class="bar-label">${modIconsHtml(item[labelKey])}</span>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, ((Number(item[valueKey]) || 0) / max) * 100)}%"></div></div>
           <span class="bar-value">${Math.round((Number(item[valueKey]) || 0) * 100)}%</span>
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
   }
 
@@ -1305,7 +1314,7 @@
     const embedded = phoneScores.matches && $("#top-plays").classList.contains("compact");
     for (const row of $("#top-table").rows) {
       const facts = row.cells[1].querySelector(".score-facts");
-      const column = row.cells[4];
+      const column = row.cells[5];
       const group = (embedded ? column : facts).querySelector(".mod-icons");
       if (group) (embedded ? facts : column).prepend(group);
     }
@@ -1354,7 +1363,7 @@
             ? `<a class="map-title" href="https://osu.ppy.sh/b/${p.beatmap_id}" target="_blank" rel="noreferrer">${esc(p.title)}</a>`
             : `<span class="map-title">${esc(p.title)}</span>`;
 
-        const search = ui.searchText({...p, platform});
+        const search = ui.searchText({...p, platform}, {includeMods: false});
         return `<tr data-position="${esc(p.position)}" data-id="${esc(p.beatmap_id)}" data-search="${esc(search)}">
           <td class="num">${esc(p.position)}</td>
           <td>
@@ -1368,6 +1377,7 @@
           </td>
           <td><span class="pill ${platformClass}">${esc(platform)}</span></td>
           <td class="num">${stars}</td>
+          <td class="grade-cell">${grade(p.rank)}</td>
           <td>${modIconsHtml(mods)}</td>
           <td class="num ${accClass}">${accuracy}</td>
           <td class="num pp-cell">${fmtPp(totalPp)}</td>
@@ -1387,7 +1397,6 @@
     sorted.forEach((play, i) => {
       const cells = tbody.rows[i].cells;
       cells[sortedColumn].classList.add("sorted-value");
-      ui.updatePpTip(cells[6], play);
     });
     if (phoneScores.matches) placeScoreMods();
     filterMaps();

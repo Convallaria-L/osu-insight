@@ -12,6 +12,13 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
   const two = number => Number(number).toLocaleString("en-US", {
     minimumFractionDigits: 2, maximumFractionDigits: 2,
   });
+  function relationColor(value, reference) {
+    const diff = Number(value) - Number(reference);
+    if (diff > 0.005) return "var(--red)";
+    if (diff < -0.005) return "var(--green)";
+    return "var(--yellow)";
+  }
+
   const message = {
     credentials: "在线对比需要先绑定 osu! API。",
     engine: "未找到 pp 引擎，请检查安装文件。",
@@ -56,7 +63,18 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
   function identity() {
     const u = model.user || {}, c = model.career || {}, meta = model.meta || {};
     const demo = source.kind === "demo", local = source.kind === "local";
+    const profileUrl = source.kind === "api" && u.id
+      ? `https://osu.ppy.sh/users/${encodeURIComponent(u.id)}` : "";
     const avatar = $("#player-avatar");
+    if (profileUrl) {
+      avatar.href = profileUrl;
+      avatar.target = "_blank";
+      avatar.rel = "noopener noreferrer";
+    } else {
+      avatar.removeAttribute("href");
+      avatar.removeAttribute("target");
+      avatar.removeAttribute("rel");
+    }
     $("#cover-art").replaceChildren();
     avatar.textContent = (u.username || "?").slice(0, 2).toUpperCase();
     if (demo) avatar.innerHTML = '<img alt="" src="/static/art/headphones.svg">';
@@ -64,7 +82,13 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
       remoteImage(u.avatar_url, avatar, true);
       remoteImage(u.cover_url, $("#cover-art"), true);
     }
-    $("#player-name").textContent = u.username || "—";
+    const name = u.username || "—";
+    if (profileUrl) {
+      $("#player-name").innerHTML =
+        `<a href="${esc(profileUrl)}" target="_blank" rel="noopener noreferrer">${esc(name)}</a>`;
+    } else {
+      $("#player-name").textContent = name;
+    }
     $("#player-sub").textContent = demo ? t("演示数据") : local ? t("本地重算") : "osu! API";
     $("#player-sub").title = demo ? t("真实谱面 · 合成成绩") : generatedTime(meta.generated_at);
     const headline = local ? c.pp_total_estimate ?? c.pp_recomputed ?? u.pp : u.pp;
@@ -72,19 +96,17 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
     if (!local && c.global_rank) {
       metrics.push([t("全球排名"), "#" + fmtInt(c.global_rank)]);
       if (c.country_rank) metrics.push([t("地区排名") + (u.country_code ? " · " + u.country_code : ""), "#" + fmtInt(c.country_rank)]);
-    } else {
-      metrics.push([t("游玩次数"), fmtInt(c.play_count)], [t("最高单曲 pp"), fmtPp(c.top_play_pp)]);
     }
     if (c.accuracy != null) metrics.push([t("准确率"), Number(c.accuracy).toFixed(2) + "%"]);
+    // Local uses the number of analysed scores in the active scoring mode;
+    // API keeps the account play count.
+    metrics.push([t("游玩次数"), fmtInt(local ? (c.scored_count ?? c.score_count ?? c.play_count ?? 0) : c.play_count)]);
+    metrics.push([t("最高单曲 pp"), fmtPp(c.top_play_pp)]);
     const pair = ([title, value]) => `<div><small>${esc(title)}</small><strong>${esc(value)}</strong></div>`;
     $("#profile-stats").innerHTML = `<div class="total-pp"><b id="player-pp">${fmtPp(headline)}</b> pp</div>` + metrics.map(pair).join("");
-    $("#metrics").innerHTML = [
-      [t("游玩次数"), fmtInt(c.play_count_total ?? c.play_count)], [t("最高单曲 pp"), fmtPp(c.top_play_pp)],
+    $("#skill-sr").innerHTML = [
       [t("最高 SR"), c.max_sr ? c.max_sr + "★" : "—"], [t("Top 20 平均 SR"), c.avg_top_sr ? c.avg_top_sr + "★" : "—"],
     ].map(pair).join("");
-    $("#recon").textContent = demo ? t("合成示例") : local ? t("本地重算") : c.pp_delta_pct == null ? t("无法对账") :
-      Math.abs(c.pp_delta_pct) < 1 ? t("官方 pp 已对齐") : t("对账偏差 ") + Number(c.pp_delta_pct).toFixed(2) + "%";
-    $("#model-note").textContent = t`加权成绩 ${fmtPp(c.pp_recomputed)} pp　奖励 ${fmtPp(c.bonus_pp)} pp　重算 ${fmtPp(c.pp_total_estimate)} pp`;
   }
 
   function mix(skills) {
@@ -233,11 +255,10 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
       row.className = "highlight";
       const art = covers.get(p.title) || ["wave","q","flame"][Math.abs(Number(p.beatmap_id) || 0)%3];
       const caption = `${p.title} · ${p.artist} [${p.version}]`;
-      row.title = caption + t(" · 在 Top 200 中查看");
       row.setAttribute("aria-label", row.title + " · " + ui.parts(p.mods).map(ui.name).join(", "));
       row.innerHTML = `<span class="track-art"><img src="/static/art/${art}.svg" alt=""></span>
         <span class="track-name"><b>${esc(p.title)}</b><small>${esc(p.artist)} · ${esc(p.version)}</small></span>
-        <span class="track-sr">${p.sr == null ? "—" : "★ " + two(p.sr)}</span>
+        <span class="track-sr">${ui.starBadge(p.sr)}${ui.grade(p.rank)}</span>
         <span class="track-mods" title="">${modIconsHtml(p.mods, false)}</span>
         <span class="track-acc">${p.acc == null ? "—" : two(p.acc)+"%"}</span>
         <span class="track-pp">${fmtPp(p.pp)} <small>pp</small></span><span aria-hidden="true">›</span>`;
@@ -345,7 +366,7 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
     const bars = graph.querySelectorAll("i"), tip = $(".graph-tip", graph);
     const index = x => Math.max(0, Math.min(counts.length-1, Math.floor((x-start)/step)));
     let current = index(row.base);
-    function show(i) {
+    function show(i, pointer) {
       bars[current].classList.remove("pointed");
       current = i;
       bars[i].classList.add("pointed");
@@ -353,12 +374,25 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
       const sign = i === counts.length-1 ? "≤" : "<";
       tip.textContent = t`${two(a)} ≤ ${axes[row.axis]} ${sign} ${two(b)}${shares ? "%" : " pp"} · ${counts[i]} 人`;
       tip.classList.remove("hidden");
-      const left = (i+.5)*step/(end-start) * graph.clientWidth - tip.offsetWidth/2;
-      tip.style.left = Math.max(0, Math.min(graph.clientWidth-tip.offsetWidth,left)) + "px";
+      const tipWidth = tip.offsetWidth || 120;
+      const tipHeight = tip.offsetHeight || 28;
+      let x, y;
+      if (pointer && typeof pointer.clientX === "number") {
+        x = pointer.clientX + 14;
+        y = pointer.clientY - tipHeight - 10;
+        if (x + tipWidth > window.innerWidth - 8) x = pointer.clientX - tipWidth - 14;
+        if (y < 8) y = pointer.clientY + 16;
+      } else {
+        const box = graph.getBoundingClientRect();
+        x = box.left + (box.width - tipWidth) / 2;
+        y = box.top - tipHeight - 8;
+      }
+      tip.style.left = Math.max(8, Math.min(x, window.innerWidth - tipWidth - 8)) + "px";
+      tip.style.top = Math.max(8, Math.min(y, window.innerHeight - tipHeight - 8)) + "px";
     }
     graph.onpointerdown = graph.onpointermove = e => {
       const box = graph.getBoundingClientRect();
-      show(index(start + (end-start) * (e.clientX-box.left)/box.width));
+      show(index(start + (end-start) * (e.clientX-box.left)/box.width), e);
     };
     graph.onfocus = () => show(current);
     graph.onblur = graph.onpointerleave = () => {
@@ -392,9 +426,11 @@ function createProfile({ $, api, ui, esc, fmtInt, fmtPp, generatedTime, rankHist
         <i style="width:${100*reference/scale}%"></i></div>`;
       const interval = !group ? "" : shares ? `${two(q1)}–${two(q3)}%` : `${fmtPp(q1)}–${fmtPp(q3)} pp`;
       const last = group ? `<span class="interval">${interval}</span><span>${below} / ${result.count}</span>`
-        : `<b>${delta > 0 ? "+" : ""}${two(delta)}</b>`;
+        : `<b style="color:${relationColor(delta, 0)}">${delta > 0 ? "+" : ""}${two(delta)}</b>`;
+      const baseColor = relationColor(base, reference);
+      const referenceColor = relationColor(reference, base);
       return `<div class="comparison-line ${axis}"><b>${axes[axis]}</b>${graph}
-        <strong>${number(base)}</strong><span>${number(reference)}</span>${last}</div>`;
+        <strong style="color:${baseColor}">${number(base)}</strong><span${group ? "" : ` style="color:${referenceColor}"`}>${number(reference)}</span>${last}</div>`;
     }).join("");
     if (group) {
       $("#compare-grid").querySelectorAll(".distribution").forEach((el,i) => bindDistribution(el,rows[i],shares));

@@ -182,6 +182,7 @@ def play_index(records: list[dict]) -> list[dict]:
                 "combo": record.get("max_combo"),
                 "max_combo": int(record.get("attributes", {}).get("max_combo") or 0),
                 "miss": record.get("nmiss"),
+                "rank": record.get("rank"),
                 "ended_at": record.get("ended_at"),
                 "platform": record.get("platform", "lazer"),
             }
@@ -400,7 +401,7 @@ def refresh_tag_fields(result: dict, cache: dict[str, list[str]]) -> None:
     total, tagged, frequencies = tag_statistics(rows)
     result["tag_total"] = total
     result["tag_sample"] = tagged
-    result["tag_base"] = total
+    result["tag_base"] = tagged
     result["tag_frequencies"] = frequencies
 
 

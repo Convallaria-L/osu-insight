@@ -37,8 +37,8 @@
   position:fixed; z-index:120; pointer-events:none; line-height:1.55;
   background:#0c0d17; color:var(--text); border:1px solid #444862; box-shadow:0 4px 18px #0005;
   /* Reusing the tip must not let its previous left offset constrain its size. */
-  width:max-content; max-width:min(340px, 100vw - 16px); padding:7px 11px; border-radius:8px;
-  font-size:.82rem; white-space:pre-line; overflow-wrap:anywhere; text-align:left;
+  width:max-content; max-width:none; padding:7px 13px; border-radius:8px;
+  font-size:.82rem; white-space:pre; overflow-wrap:normal; text-align:left;
 }
 .loading.has-preview {
   display:grid; grid-template-columns:minmax(0, 1fr) auto auto; align-items:center;
@@ -56,6 +56,9 @@
   background:#1a1a33; min-height:144px; display:flex; gap:22px; align-items:center; padding:18px 28px;
 }
 #live-avatar { flex:none; background:linear-gradient(140deg,#ffc3a9,#fa8aba,#af7ae8); color:#19182b; }
+#live-avatar { text-decoration:none; }
+#live-avatar[href] { cursor:pointer; }
+#live-user a { color:inherit; }
 .live-about { min-width:0; }
 .live-title { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
 .live-title h2 { margin:0; font-size:clamp(1.35rem, 2.4vw, 1.9rem); overflow-wrap:anywhere; }

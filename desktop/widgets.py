@@ -10,12 +10,14 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QFont,
     QFontMetrics,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
+    QIcon,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -36,9 +38,52 @@ from app.config import ASSET_ROOT
 from desktop import theme
 from desktop.i18n import t as tr
 from desktop.terms import STAR_COLORS, mod_parts, mod_text, tag_text
+from desktop.tooltip import hide_tip, show_tip
 
 ICON_DIR = ASSET_ROOT / "web" / "icons" / "mods"
+GRADE_DIR = ASSET_ROOT / "web" / "icons" / "grades"
 _ICON_CACHE: dict[str, QPixmap] = {}
+
+
+def grade_key(value: Any) -> str:
+    """Normalise osu! API/stable/lazer grade values to official icon keys."""
+    raw = str(value or "").strip().upper()
+    return {
+        "SS": "X",
+        "X": "X",
+        "XH": "XH",
+        "S": "S",
+        "SH": "SH",
+        "A": "A",
+        "B": "B",
+        "C": "C",
+        "D": "D",
+        "E": "E",
+        "F": "F",
+    }.get(raw, raw)
+
+
+def grade_icon(value: Any) -> QIcon | None:
+    """Return the lazer score-rank badge icon when the rank has an asset."""
+    key = grade_key(value)
+    path = GRADE_DIR / f"lazer-{key}.png"
+    return QIcon(str(path)) if key and path.exists() else None
+
+
+def grade_item(value: Any) -> QTableWidgetItem:
+    """A table cell showing the osu!lazer score-rank badge."""
+    item = QTableWidgetItem()
+    key = grade_key(value)
+    shown = {"X": "SS", "XH": "SS", "SH": "S"}.get(key, key) or "—"
+    icon = grade_icon(value)
+    if icon is not None:
+        item.setIcon(icon)
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, shown)
+    else:
+        item.setText(shown)
+    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+    item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+    return item
 
 
 class MenuPicker(QComboBox):
@@ -84,7 +129,6 @@ class ScoreTitle(QLabel):
             extra.append(f"{minutes}:{seconds:02}")
         lines = [s for s in (self.title, self.detail, " · ".join(extra)) if s]
         self.setAccessibleName("\n".join(lines))
-        self.setToolTip("<qt>" + "<br>".join(map(escape, lines)) + "</qt>")
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setOpenExternalLinks(self.map_id > 0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -139,6 +183,22 @@ class ScoreTable(QTableWidget):
         if self.columnCount() > 1:
             fixed = self.horizontalHeader().length() - self.columnWidth(1)
             self.setColumnWidth(1, max(self.MIN_TITLE_WIDTH, self.viewport().width() - fixed))
+
+    def tooltip_at(self, global_pos) -> str:
+        """Resolve item/mod tooltips at a global cursor position."""
+        index = self.indexAt(self.viewport().mapFromGlobal(global_pos))
+        if not index.isValid():
+            return ""
+        delegate = self.itemDelegateForColumn(index.column())
+        if isinstance(delegate, ModDelegate):
+            rect = QRectF(self.visualRect(index)).adjusted(4, 0, -3, -1)
+            return mod_hit(
+                str(index.data() or "NM"),
+                rect,
+                self.viewport().mapFromGlobal(global_pos),
+            )
+        value = index.data(Qt.ItemDataRole.ToolTipRole)
+        return str(value) if value else ""
 
 
 def fmt_int(value: Any) -> str:
@@ -349,6 +409,14 @@ class ModDelegate(QStyledItemDelegate):
         painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
         painter.restore()
 
+    def tooltip_at(self, index, global_pos, view) -> str:
+        rect = QRectF(view.visualRect(index)).adjusted(4, 0, -3, -1)
+        return mod_hit(
+            str(index.data() or "NM"),
+            rect,
+            view.viewport().mapFromGlobal(global_pos),
+        )
+
     def helpEvent(self, event, view, option, index):  # noqa: N802
         if event.type() == QEvent.Type.ToolTip:
             rect = QRectF(option.rect).adjusted(4, 0, -3, -1)
@@ -364,6 +432,7 @@ class ModIcons(QWidget):
         self.icon_size = height
         self.setAccessibleName(mod_text(value))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
         n = len(mod_parts(value))
         self.setFixedSize(math.ceil(n * (height * 10 / 7 + 3)), height + 5)
 
@@ -373,20 +442,29 @@ class ModIcons(QWidget):
         p.end()
 
     def _show(self, pos):
-        QToolTip.showText(
-            self.mapToGlobal(pos),
+        show_tip(
             mod_hit(self.mods, QRectF(self.rect()), pos, self.icon_size),
-            self,
+            owner=self,
         )
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        self._show(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        # A click/long press is exactly the same as hover; no extra tooltip.
+        self._show(event.position().toPoint())
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        hide_tip()
+        super().leaveEvent(event)
 
     def event(self, event):
         if event.type() == QEvent.Type.ToolTip:
             self._show(event.pos())
             return True
         return super().event(event)
-
-    def mousePressEvent(self, event):
-        self._show(event.position().toPoint())
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -445,8 +523,16 @@ class RadarChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         width, height = self.width(), self.height()
-        cx, cy = width / 2, height / 2 + 8
-        radius = min(width / 3.4, height / 2.55)
+        cx = width / 2
+        # Fit the radar and its labels edge-to-edge vertically.  The aim label
+        # needs 24px above the top vertex; the lower labels need about 15px
+        # below the bottom vertices.  Keep a small 4px breathing margin.  The
+        # width guard stops the side labels from being clipped.
+        radius = min(
+            max(10.0, (height - 47) / 1.8),
+            max(10.0, (width / 2 - 74) / 1.03923),
+        )
+        cy = 28 + radius * 1.2
 
         def vertex(axis: str, scale: float = 1.0) -> QPointF:
             ux, uy = self._VERTICES[axis]
@@ -541,6 +627,7 @@ class BarList(QWidget):
         super().__init__(parent)
         self.mods = mods
         self.active = 0
+        self._hover = -1
         self._rows: list[tuple[str, float]] = []
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -555,23 +642,55 @@ class BarList(QWidget):
             text = tag_text(name)[1]
         return f"{text}\n{value:.1%}"
 
-    def _reveal(self, pos=None):
+    def _reveal(self, pos=None, *, hover=False):
         if not self._rows:
             return
         point = pos or self.rect().topLeft() + QPoint(8, (self.active+1) * self.ROW)
-        QToolTip.showText(self.mapToGlobal(point), self._label(self.active, pos), self)
+        text = self._label(self.active, pos)
+        if hover:
+            show_tip(text, owner=self)
+        else:
+            QToolTip.showText(self.mapToGlobal(point), text, self)
         self.update()
 
     def event(self, event):
         if event.type() == QEvent.Type.ToolTip and self._rows:
             self.active = min(max(0, event.pos().y() // self.ROW), len(self._rows) - 1)
-            self._reveal(event.pos())
+            self._reveal(event.pos(), hover=True)
             return True
         return super().event(event)
 
+    def enterEvent(self, event):  # noqa: N802
+        if self._rows:
+            point = self.mapFromGlobal(QCursor.pos())
+            index = min(max(0, int(point.y()) // self.ROW), len(self._rows) - 1)
+            self._hover = index
+            self.active = index
+            self._reveal(point, hover=True)
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._rows:
+            index = min(max(0, int(event.position().y()) // self.ROW), len(self._rows) - 1)
+            if index != self._hover or index != self.active:
+                self._hover = index
+                self.active = index
+                self._reveal(event.position().toPoint(), hover=True)
+        super().mouseMoveEvent(event)
+
     def mousePressEvent(self, event):
-        self.active = max(0, min(int(event.position().y()) // self.ROW, len(self._rows)-1))
-        self._reveal(event.position().toPoint())
+        # A click/long press behaves exactly like hover; no extra effect.
+        if self._rows:
+            self.active = max(0, min(int(event.position().y()) // self.ROW, len(self._rows)-1))
+            self._hover = self.active
+            self._reveal(event.position().toPoint(), hover=True)
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hover = -1
+        hide_tip()
+        self.update()
+        super().leaveEvent(event)
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -604,9 +723,10 @@ class BarList(QWidget):
             painter.end()
             return
         maximum = max((value for _, value in self._rows), default=0.001) or 0.001
+        pad_x = 6
         label_w, value_w = (96 if self.mods else min(200, max(125, width // 4))), 42
-        track_x = label_w + 8
-        track_w = max(40, width - track_x - value_w - 10)
+        track_x = pad_x + label_w + 8
+        track_w = max(40, width - track_x - value_w - pad_x - 4)
         bar_h = 8
         label_font = QFont("Segoe UI")
         label_font.setPixelSize(12)
@@ -614,17 +734,17 @@ class BarList(QWidget):
         value_font.setPixelSize(12)
         for index, (name, share) in enumerate(self._rows):
             y = index * self.ROW + 4
-            if self.hasFocus() and self.active == index:
+            if (self.hasFocus() and self.active == index) or self._hover == index:
                 painter.setPen(QPen(QColor(theme.ACCENT), 1))
                 painter.setBrush(QColor(theme.HOVER_BG))
                 painter.drawRoundedRect(QRectF(0.5, y - 1, width-1, self.ROW - 4), 5, 5)
             painter.setPen(QColor(theme.TEXT))
             painter.setFont(label_font)
-            box = QRectF(0, y, label_w, self.ROW - 6)
+            box = QRectF(pad_x, y, label_w, self.ROW - 6)
             if self.mods:
                 draw_mods(painter, name, box)
             else:
-                text = QFontMetrics(label_font).elidedText(tag_text(name)[0], Qt.TextElideMode.ElideRight, label_w)
+                text = QFontMetrics(label_font).elidedText(str(name), Qt.TextElideMode.ElideRight, label_w)
                 painter.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
             track_y = y + (self.ROW - 6 - bar_h) / 2
             painter.setPen(QPen(QColor(theme.TRACK_BORDER), 1))
@@ -642,7 +762,7 @@ class BarList(QWidget):
             painter.setPen(QColor(theme.MUTED))
             painter.setFont(value_font)
             painter.drawText(
-                QRectF(width - value_w - 2, y, value_w, self.ROW - 6),
+                QRectF(width - value_w - pad_x, y, value_w, self.ROW - 6),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 f"{round(share * 100)}%",
             )
@@ -818,8 +938,9 @@ class LineChart(QWidget):
                 self._hover = index
                 name, value = self._points[index]
                 value_text = f"{value:,.0f}" if self._integer else f"{value:,.2f}"
-                QToolTip.showText(
-                    event.globalPosition().toPoint(), f"{name}: {value_text}{self._unit}"
+                show_tip(
+                    f"{name}: {value_text}{self._unit}",
+                    owner=self,
                 )
                 self.update()
         super().mouseMoveEvent(event)
@@ -828,6 +949,7 @@ class LineChart(QWidget):
         if self._hover != -1:
             self._hover = -1
             self.update()
+        hide_tip()
         super().leaveEvent(event)
 
 
@@ -1028,8 +1150,7 @@ class HistogramChart(QWidget):
                 self._hover = index
                 left_value = low + index * step
                 right_value = low + (index + 1) * step
-                QToolTip.showText(
-                    event.globalPosition().toPoint(),
+                show_tip(
                     tr(
                         "{a}–{b}{unit} · {share}%（{n} 条）",
                         a=f"{left_value:.{self._digits}f}",
@@ -1038,6 +1159,7 @@ class HistogramChart(QWidget):
                         share=f"{shares[index] * 100:.1f}",
                         n=counts[index],
                     ),
+                    owner=self,
                 )
                 self.update()
         super().mouseMoveEvent(event)
@@ -1046,6 +1168,7 @@ class HistogramChart(QWidget):
         if self._hover != -1:
             self._hover = -1
             self.update()
+        hide_tip()
         super().leaveEvent(event)
 
 
@@ -1151,6 +1274,31 @@ class StarRatingDelegate(QStyledItemDelegate):
         from PySide6.QtCore import QSize
 
         return QSize(74, 44)
+
+
+class LinkLabel(QLabel):
+    """A QLabel that behaves like a link (mouse and keyboard)."""
+
+    clicked = Signal()
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class PillDelegate(QStyledItemDelegate):

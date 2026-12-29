@@ -108,5 +108,10 @@
   "配置文件 {0}": "Settings file {0}",
   "重算 pp 与官方 pp 存在明显差异：最大 |Δ| {0} pp（{1} 条有官方值）。": "The largest difference is {0} pp across {1} scores with an official value.",
   "需要官方引擎的 pp_aim / pp_speed / pp_reading 才能生成三元图。": "The triangle requires aim, speed and reading pp from the official engine.",
-  "（本人）": " (you)"
+  "（本人）": " (you)",
+  "搜索谱面、曲师或难度名": "Find map, artist, or difficulty",
+  "Top 200 成绩玩家标签统计": "Top 200 score player tag stats",
+  "共 {0} 张谱面，{1} 张有标签。占比按有标签的谱面计算。悬停查看原文和含义。": "{0} maps, {1} with tags. Percentages include tagged maps. Hover for definitions.",
+  "评分": "Grade",
+  "四项分量不能直接相加。IF FC 按当前准确率、零失误和满连击重新计算。": "The four components do not add up directly. IF FC assumes the same accuracy, no misses and full combo."
 }

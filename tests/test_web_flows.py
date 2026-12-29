@@ -192,6 +192,8 @@ def test_web_background_and_setup_continuation(site):
     page.click('#activity button:has-text("查看结果")')
     assert page.inner_text("#player-name") == "Alice"
     assert page.input_value("#setup-client-secret") == ""
+    assert page.get_attribute("#player-avatar", "href") == "https://osu.ppy.sh/users/42"
+    assert page.locator("#player-name a").get_attribute("href") == "https://osu.ppy.sh/users/42"
 
 
 def test_web_filter_sort_history_and_narrow_layout(site):
@@ -207,6 +209,9 @@ def test_web_filter_sort_history_and_narrow_layout(site):
     page.click("#mod-apply")
     page.wait_for_selector("#mod-result-card:visible")
     assert page.locator("#mod-result-metrics .v").nth(2).inner_text() == "14"
+    assert page.locator("#mod-result-card thead th").nth(4).inner_text() == "评分"
+    assert page.locator("#mod-result-table .star-badge").first.is_visible()
+    assert page.locator("#mod-result-table .grade-icon").first.is_visible()
     page.click("#mod-filter-btn")
     page.click("#mod-clear")
     page.keyboard.press("Escape")
@@ -336,6 +341,9 @@ def test_web_peer_distribution_named_player_and_mobile_layout(site):
     page.click("#demo-btn")
     page.wait_for_selector(".distribution")
     assert page.locator(".distribution").count() == 3
+    assert page.eval_on_selector(
+        ".comparison-line.aim strong", "el => getComputedStyle(el).color"
+    ) == "rgb(255, 107, 107)"
     assert page.get_attribute('[data-compare="peers"]', "aria-pressed") == "true"
     assert page.get_attribute('[data-unit="pp"]', "aria-pressed") == "true"
     assert "100/100" in page.inner_text("#comparison-info")
@@ -442,6 +450,8 @@ def test_web_progressive_profile_preserves_search_and_drafts(site):
     page.press("#setup-client-secret", "Enter")
     page.wait_for_selector("#live-rows tr:nth-child(4)")
     assert page.inner_text("#live-user") == "Alice"
+    assert page.get_attribute("#live-avatar", "href") == "https://osu.ppy.sh/users/42"
+    assert page.locator("#live-user a").get_attribute("href") == "https://osu.ppy.sh/users/42"
     assert "IF FC" in page.locator("#live-rows tr td:last-child").first.get_attribute("data-tip")
     page.keyboard.press("Control+f")
     assert page.locator("#live-search").evaluate("el => el === document.activeElement")
@@ -490,7 +500,8 @@ def test_web_term_tooltips_language_and_preserved_comparison(site):
     tag.focus()
     assert "/" in page.inner_text(".term-tip")
     cn = tag.inner_text()
-    assert "/" not in cn
+    assert "/" in cn  # raw related-tag text is shown in every language
+    assert page.inner_text("#tags-card h2") == "Top 200 成绩玩家标签统计"
     page.click("#mod-filter-btn")
     page.locator("#mod-options .mod-icon").first.hover()
     page.wait_for_selector("#mod-modal .term-tip")
@@ -499,13 +510,15 @@ def test_web_term_tooltips_language_and_preserved_comparison(site):
     page.click("#mod-apply")
     page.wait_for_selector("#mod-result-card:visible")
     page.click('[data-unit="shares"]')
-    page.fill("#map-search", "Double Time")
+    page.fill("#map-search", "HD")
+    assert page.locator("#top-table tr:visible").count() == 0
+    page.fill("#map-search", "quaver")
     assert 0 < page.locator("#top-table tr:visible").count() < page.locator("#top-table tr").count()
     page.click("#setup-btn")
     page.select_option("#ui-language", "en")
     page.click("#setup-close")
     assert page.is_visible("#mod-result-card")
-    assert page.input_value("#map-search") == "Double Time"
+    assert page.input_value("#map-search") == "quaver"
     assert page.get_attribute('[data-unit="shares"]', "aria-pressed") == "true"
     assert "/" in tag.inner_text()
     tag.focus()
@@ -551,6 +564,9 @@ def test_web_score_table_full_compact_and_language_change(site):
     page = site.page
     page.click("#demo-btn")
     page.wait_for_selector("#top-table tr")
+    assert page.get_attribute("#player-avatar", "href") is None
+    assert page.locator(".highlight .track-sr .star-badge").first.is_visible()
+    assert page.locator(".highlight .track-sr .grade-icon").first.is_visible()
     table = page.locator("#top-plays")
     table.scroll_into_view_if_needed()
     toggle = table.locator(".column-toggle")
@@ -561,14 +577,10 @@ def test_web_score_table_full_compact_and_language_change(site):
         page.select_option("#ui-language", language)
         page.click("#setup-close")
         page.wait_for_selector('#top-plays .column-toggle[aria-expanded="true"]')
-        assert table.locator("thead th:visible").count() == 15
+        assert table.locator("thead th:visible").count() == 16
         assert table.locator(".table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")
         assert "—" not in first.inner_text()
-        first.locator(".pp-cell").focus()
-        tip = page.inner_text(".term-tip")
-        for name in ("Aim pp", "Speed pp", "Reading pp", "Acc pp", "IF FC"):
-            assert name in tip
-        page.keyboard.press("Escape")
+        first.locator(".pp-cell").click()
         assert not page.is_visible(".term-tip")
     page.set_viewport_size({"width": 1024, "height": 780})
     page.wait_for_selector('#top-plays .column-toggle[aria-expanded="false"]')
@@ -583,33 +595,28 @@ def test_web_score_table_full_compact_and_language_change(site):
     facts.locator(".mod-icon").first.click()
     assert "(HD)" in page.inner_text(".term-tip")
     first.locator(".pp-cell").click()
-    assert "IF FC" in page.inner_text(".term-tip")
+    assert not page.is_visible(".term-tip")
     toggle.click()
     assert not facts.is_visible()
-    assert first.locator("td:nth-child(5) .mod-icon").first.is_visible()
+    assert first.locator("td:nth-child(6) .mod-icon").first.is_visible()
     table.locator('[data-sort="pp_reading"] button').click()
     toggle.click()
     assert table.locator('[data-sort="pp_reading"][aria-sort="descending"]').is_visible()
     assert table.locator(".table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")
 
 
-def test_web_pp_tip_fits_after_switching_from_desktop_to_phone(site):
+def test_web_top200_component_cells_have_no_tooltip(site):
     page = site.page
     page.click("#demo-btn")
     page.wait_for_selector("#top-table tr")
     plays = page.locator("#top-table .pp-cell")
-    plays.first.hover()
-    assert page.locator(".term-tip").bounding_box()["x"] > 390
-    page.keyboard.press("Escape")
-    for width, height in ((390, 815), (568, 315), (320, 640)):
+    for width, height in ((1350, 900), (390, 815), (568, 315), (320, 640)):
         page.set_viewport_size({"width": width, "height": height})
-        page.wait_for_selector('#top-plays .column-toggle[aria-expanded="false"]')
         target = plays.nth(2)
         target.evaluate("el => el.scrollIntoView({block:'center'})")
+        target.hover()
+        page.wait_for_timeout(100)
+        assert not page.is_visible(".term-tip")
         target.click()
-        tip = page.locator(".term-tip")
-        assert "IF FC" in tip.inner_text()
-        box = tip.bounding_box()
-        assert box["x"] >= 7 and box["x"] + box["width"] <= width - 7
-        assert box["y"] >= 7 and box["y"] + box["height"] <= height - 7
-        page.keyboard.press("Escape")
+        assert not page.is_visible(".term-tip")
+

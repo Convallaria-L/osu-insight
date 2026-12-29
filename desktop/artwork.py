@@ -172,6 +172,8 @@ class Banner(QWidget):
 
 
 class Portrait(QWidget):
+    clicked = Signal()
+
     def __init__(self, cache: ArtCache, user: dict, kind: str):
         super().__init__()
         self.setFixedSize(94, 94)
@@ -184,6 +186,13 @@ class Portrait(QWidget):
         if url == self.url:
             self.pix = pix
             self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)

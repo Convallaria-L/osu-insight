@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QUrl, Qt
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -63,13 +63,24 @@ def hero(data: dict, kind: str, cache: ArtCache, refresh) -> QWidget:
     layout = QHBoxLayout(area)
     layout.setContentsMargins(27, 16, 22, 16)
     layout.setSpacing(23)
-    layout.addWidget(Portrait(cache, user, kind))
+    portrait = Portrait(cache, user, kind)
+    profile_url = ""
+    if kind == "api":
+        user_id = str(user.get("id") or "")
+        if user_id.isdigit() and int(user_id) > 0:
+            profile_url = f"https://osu.ppy.sh/users/{user_id}"
+    if profile_url:
+        portrait.clicked.connect(lambda url=profile_url: QDesktopServices.openUrl(QUrl(url)))
+        portrait.setCursor(Qt.CursorShape.PointingHandCursor)
+    layout.addWidget(portrait)
     info = QVBoxLayout()
     info.setSpacing(9)
     heading = QHBoxLayout()
     heading.setSpacing(12)
-    username = label()
+    username = widgets.LinkLabel() if profile_url else label()
     username.setProperty("role", "playerName")
+    if profile_url:
+        username.clicked.connect(lambda url=profile_url: QDesktopServices.openUrl(QUrl(url)))
     username.setTextFormat(Qt.TextFormat.PlainText)
     name = str(user.get("username") or "—")
     username.setText(name)
@@ -130,11 +141,20 @@ def hero(data: dict, kind: str, cache: ArtCache, refresh) -> QWidget:
                     "#" + fmt_int(career["country_rank"]),
                 )
             )
-    else:
-        stats.append((tr("游玩次数"), fmt_int(career.get("play_count"))))
-        stats.append((tr("最高单曲 pp"), fmt_pp(career.get("top_play_pp"))))
     if career.get("accuracy") is not None:
         stats.append((tr("准确率"), f"{float(career['accuracy']):.2f}%"))
+    if local:
+        # Local "play count" is the number of scores in the current scoring
+        # mode (official-only vs all scores), not the total account play count.
+        analyzed = career.get("scored_count")
+        if analyzed is None:
+            analyzed = career.get("score_count")
+        if analyzed is None:
+            analyzed = career.get("play_count")
+        stats.append((tr("游玩次数"), fmt_int(analyzed or 0)))
+    else:
+        stats.append((tr("游玩次数"), fmt_int(career.get("play_count"))))
+    stats.append((tr("最高单曲 pp"), fmt_pp(career.get("top_play_pp"))))
     for title, value in stats:
         column = QVBoxLayout()
         column.setSpacing(1)
@@ -334,9 +354,9 @@ class Highlight(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(lambda: callback(play["position"]))
         caption = f"{play.get('title')} · {play.get('artist')} [{play.get('version')}]"
+        self.caption = caption
         self.mods = str(play.get("mods") or "NM")
         self.setAccessibleName(caption + " · " + widgets.mod_text(self.mods) + " · " + fmt_pp(play.get("pp")) + " pp")
-        self.setToolTip(caption + "\n" + tr("在 Top 200 中查看"))
         self.image = artwork(self._poster(), 168)
         self.url = ""
         mapset = str(play.get("beatmapset_id") or "")
@@ -349,6 +369,14 @@ class Highlight(QPushButton):
 
     def _mod_rect(self):
         return QRectF(self.width() - 320, 0, 89, self.height())
+
+    def tooltip_at(self, global_pos) -> str:
+        # Map-name hover intentionally shows no tooltip; only the mod icons
+        # keep their detailed annotation.
+        point = self.mapFromGlobal(global_pos)
+        if self._mod_rect().contains(QPointF(point)):
+            return widgets.mod_hit(self.mods, self._mod_rect(), point)
+        return ""
 
     def event(self, event):
         if event.type() == QEvent.Type.ToolTip and self._mod_rect().contains(event.pos()):
@@ -404,7 +432,35 @@ class Highlight(QPushButton):
         detail = f"{info.get('artist') or ''}  ·  {info.get('version') or ''}"
         text(90, 31, title_width, 21, detail, 13, theme.MUTED)
         sr = info.get("sr")
-        text(w - 420, 0, 74, h, f"★ {sr:.2f}" if sr else "—", 13, theme.YELLOW, True)
+        if sr is None:
+            background, foreground, label_text = QColor("#aaaaaa"), QColor("#000000"), "—"
+        else:
+            star = float(sr)
+            background = widgets.StarRatingDelegate.background_for(star)
+            foreground = widgets.StarRatingDelegate.text_for(star)
+            label_text = f"{star:.2f}★"
+        star_font = _font(11, True)
+        p.setFont(star_font)
+        bubble_width = QFontMetrics(star_font).horizontalAdvance(label_text) + 14
+        bubble_height = 20
+        bubble = QRectF(w - 440 + 4, (h - bubble_height) / 2, bubble_width, bubble_height)
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(background)
+        p.drawRoundedRect(bubble, bubble_height / 2, bubble_height / 2)
+        p.setPen(foreground)
+        p.drawText(bubble, Qt.AlignmentFlag.AlignCenter, label_text)
+        p.restore()
+        grade_icon = widgets.grade_icon(info.get("rank"))
+        if grade_icon is not None:
+            grade_x = bubble.right() + 6
+            p.save()
+            grade_icon.paint(
+                p,
+                QRect(round(grade_x), round((h - 20) / 2), 40, 20),
+                Qt.AlignmentFlag.AlignCenter,
+            )
+            p.restore()
         widgets.draw_mods(p, self.mods, self._mod_rect())
         acc = info.get("acc")
         text(
