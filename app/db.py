@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.config import ROOT
+from app.config import ASSET_ROOT
 
 
 def utcnow() -> str:
@@ -36,7 +36,7 @@ class Database:
             con.close()
 
     def init(self) -> None:
-        sql = (ROOT / "docs" / "schema.sql").read_text(encoding="utf-8")
+        sql = (ASSET_ROOT / "docs" / "schema.sql").read_text(encoding="utf-8")
         with self.connect() as con:
             con.executescript(sql)
 
@@ -349,6 +349,32 @@ class Database:
         if not user:
             return None
         return self.latest_analysis(int(user["id"]))
+
+    def save_skill_reference(self, user_id: int, payload: dict) -> None:
+        with self.connect() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO skill_references VALUES (?, ?, ?)",
+                (user_id, _dumps(payload), utcnow()),
+            )
+
+    def skill_snapshots(self) -> Iterator[dict]:
+        """Only select fields needed for comparison, not hundreds of scores per user."""
+        with self.connect() as con:
+            rows = con.execute(
+                """
+                SELECT json_object('user', json_extract(payload_json, '$.user'),
+                                   'career', json_extract(payload_json, '$.career'),
+                                   'meta', json_extract(payload_json, '$.meta'),
+                                   'skills3', json_extract(payload_json, '$.skills3')) AS summary
+                FROM analyses
+                WHERE id IN (SELECT max(id) FROM analyses WHERE kind='profile' GROUP BY user_id)
+                AND json_valid(payload_json)
+                UNION ALL
+                SELECT payload_json FROM skill_references WHERE json_valid(payload_json)
+                """
+            )
+            for row in rows:
+                yield json.loads(row["summary"])
 
     # -- jobs --------------------------------------------------------------
     def create_job(self, job_id: str, kind: str, user_id: int | None = None) -> None:

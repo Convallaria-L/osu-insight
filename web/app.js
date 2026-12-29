@@ -70,6 +70,10 @@
     return body;
   }
 
+  const profile = createProfile({
+    $, api, esc, fmtInt, fmtPp, generatedTime, rankHistoryPairs, jump, openSetupModal, filterMaps,
+  });
+
   function setView(view) {
     if (state.view === "dashboard" && view !== "dashboard") state.scroll = window.scrollY;
     state.view = view;
@@ -227,7 +231,7 @@
     homeHint();
     toast("osu! API 绑定成功");
     await loadMeta().catch(error => toast(error.message));
-    if (state.view === "home") resume?.();
+    if (state.view === "home" || state.view === "dashboard") resume?.();
   }
 
   function renderHome(replace = false) {
@@ -790,20 +794,11 @@
       mode: data.meta?.mode === "all" ? "all" : "official",
       player: String(data.meta?.player?.id ?? state.localPlayer ?? ""),
     };
-    renderPlayer(data);
-    renderMetrics(data);
-    renderSkills3(prepareSkills3(data.skills3 || null, data));
+    const breakdown = prepareSkills3(data.skills3 || null, data);
+    profile.render(data, state.current, breakdown);
+    renderSkills3(breakdown);
     renderMods(data.mods || [], data.mods_breakdown || []);
     renderTags(data);
-    // Monthly Top200 pp is a local-only chart (API mode no longer shows it).
-    $("#monthly-card").classList.toggle("hidden", !isLocal);
-    if (isLocal) renderMonthlyPp(data.monthly_pp || []);
-    renderTrend(data, isLocal);
-    $("#trend-jump").dataset.target = isLocal ? "monthly-card" : "trend-card";
-    const noTrend = isLocal ? !data.monthly_pp?.length : (data.rank_history || []).length < 2;
-    $("#trend-jump").classList.toggle("hidden", noTrend);
-    $("#monthly-card").classList.toggle("hidden", !isLocal || noTrend);
-    $("#trend-card").classList.toggle("hidden", isLocal || noTrend);
     updatePicker();
     // API mode only displays the Top 200 panels; local keeps both all + Top 200.
     $("#sr-all-panel").classList.toggle("hidden", !isLocal);
@@ -861,78 +856,6 @@
       `生成于 ${m.generated_at || "—"} · 算法 epoch ${m.algorithm_epoch || "—"} · ` +
       `引擎 ${m.engine_version || "—"} · 有效成绩 ${m.score_count ?? "—"} 条 · ` +
       `属性覆盖 ${Math.round((m.attribute_coverage || 0) * 100)}%`;
-  }
-
-  function renderPlayer(data) {
-    const user = data.user || {};
-    const avatar = $("#player-avatar");
-    if (user.avatar_url) {
-      avatar.innerHTML = `<img src="${esc(user.avatar_url)}" alt="">`;
-    } else {
-      avatar.textContent = String(user.username || "?").slice(0, 2).toUpperCase();
-    }
-    $("#player-name").textContent = user.username || "—";
-
-    $("#player-sub").textContent = data.meta?.demo
-      ? "真实谱面 · 合成成绩"
-      : [data.meta?.local ? "本地成绩" : "osu! API", generatedTime(data.meta?.generated_at)]
-          .filter(Boolean).join(" · ");
-
-    const career = data.career || {};
-    // Local mode never has an account-wide pp, so show the estimated total
-    // (Top100 weighted sum + bonus pp) to stay comparable with the API number.
-    const headlinePp = data.meta?.local
-      ? career.pp_total_estimate ?? career.pp_recomputed ?? user.pp
-      : user.pp;
-    $("#player-pp").textContent = fmtPp(headlinePp);
-
-    const delta = career.pp_delta_pct;
-    const recon = $("#recon");
-    if (data.meta?.demo) {
-      recon.textContent = "演示";
-      recon.className = "recon warn";
-    } else if (data.meta?.local) {
-      recon.textContent = "本地重算";
-      recon.className = "recon";
-    } else if (delta == null) {
-      recon.textContent = "无法对账";
-      recon.className = "recon";
-    } else if (Math.abs(delta) < 1.0) {
-      recon.textContent = "官方 pp 已对齐";
-      recon.className = "recon ok";
-    } else {
-      recon.textContent = `对账偏差 Δ${delta.toFixed(2)}%`;
-      recon.className = "recon warn";
-    }
-  }
-
-  function renderMetrics(data) {
-    const c = data.career || {};
-    const items = [
-      ["全球排名", c.global_rank ? `#${fmtInt(c.global_rank)}` : "—",
-        c.country_rank ? `${data.user?.country_code || "国家"} #${fmtInt(c.country_rank)}` : ""],
-      ["准确率",
-        c.accuracy != null ? `${Number(c.accuracy).toFixed(2)}%` : "—",
-        data.meta?.local ? "每图最佳加权平均" : "玩家资料页"],
-      ["游玩次数", fmtInt(c.play_count_total ?? c.play_count),
-        `计分成绩 ${fmtInt(c.scored_count ?? c.score_count)} 条`],
-      ["最高单曲 pp", fmtPp(c.top_play_pp), `Top20 平均 ${c.avg_top_sr ?? "—"}★`],
-      ["重算 pp", fmtPp(c.pp_total_estimate), `${fmtPp(c.pp_recomputed)} + ${fmtPp(c.bonus_pp)} bonus`],
-      ["最高 SR", c.max_sr ? `${c.max_sr}★` : "—", `有效成绩 ${fmtInt(c.score_count)} 条`],
-    ];
-    if (c.global_rank == null) {
-      items.shift();
-    }
-    $("#metrics").innerHTML = items
-      .map(
-        ([k, v, s]) => `
-        <div class="metric">
-          <div class="k">${esc(k)}</div>
-          <div class="v">${esc(v)}</div>
-          <div class="s">${esc(s)}</div>
-        </div>`
-      )
-      .join("");
   }
 
   function computeSkills3FromReport(rows) {
@@ -1031,9 +954,7 @@
       shares.aim * vertices.aim[0] + shares.speed * vertices.speed[0] + shares.reading * vertices.reading[0],
       shares.aim * vertices.aim[1] + shares.speed * vertices.speed[1] + shares.reading * vertices.reading[1],
     ];
-    const dx = point[0] - center[0];
-    const dy = point[1] - center[1];
-    const dominant = skills.dominant || "aim";
+    const names = {aim:"瞄准", speed:"速度", reading:"读图"};
     const pct = (value) => `${Math.round(value * 100)}%`;
 
     const grid = [];
@@ -1046,58 +967,40 @@
       const s = scale(vertices.speed, center);
       const r = scale(vertices.reading, center);
       grid.push(
-        `<polygon points="${a.join(",")} ${s.join(",")} ${r.join(",")}" fill="none" stroke="#2a2e3d" stroke-width="1"/>`
+        `<polygon points="${a.join(",")} ${s.join(",")} ${r.join(",")}" fill="none" stroke="var(--line)" stroke-width="1"/>`
       );
     }
 
     const label = (text, x, y, pctValue, anchor = "middle") => `
       <text x="${x}" y="${y}" text-anchor="${anchor}" class="vertex">${text}</text>
-      <text x="${x}" y="${y + 15}" text-anchor="${anchor}" class="vertex-pct">${pct(pctValue)}</text>`;
+      <text x="${x}" y="${y + 15}" text-anchor="${anchor}" class="vertex-pct" fill="var(--${text.toLowerCase()})">${pct(pctValue)}</text>`;
 
     box.innerHTML = `
       <svg viewBox="0 0 360 290" role="img" aria-label="Aim Speed Reading 三元技能图">
         <polygon points="${vertices.aim.join(",")} ${vertices.speed.join(",")} ${vertices.reading.join(",")}"
-          fill="rgba(255,102,170,0.055)" stroke="#4a2d40" stroke-width="1.5"/>
+          fill="rgba(255,102,170,0.055)" stroke="var(--aim)" stroke-opacity=".65" stroke-width="1.5"/>
         ${grid.join("")}
         <line x1="${center[0]}" y1="${center[1]}" x2="${point[0]}" y2="${point[1]}"
           stroke="var(--blue)" stroke-width="2" stroke-dasharray="4 3"/>
         <circle cx="${center[0]}" cy="${center[1]}" r="4" fill="#0e1017" stroke="var(--muted)" stroke-width="1.5"/>
         <circle cx="${point[0]}" cy="${point[1]}" r="7" fill="var(--pink)" stroke="#fff" stroke-width="1.5"/>
-        <text x="${point[0] + 10}" y="${point[1] - 8}" class="offset-label">+${dominant.toUpperCase()}</text>
         <text x="${center[0]}" y="${center[1] + 22}" text-anchor="middle" class="center-label">CENTER</text>
         ${label("AIM", vertices.aim[0], vertices.aim[1] - 12, shares.aim)}
         ${label("SPEED", vertices.speed[0] + 3, vertices.speed[1] + 18, shares.speed, "start")}
         ${label("READING", vertices.reading[0] - 3, vertices.reading[1] + 18, shares.reading, "end")}
       </svg>`;
 
-    const extraLegend = [
-      ["ACC PP", skills.accuracy_pp],
-      ["BONUS", skills.bonus_pp],
-    ]
-      .map(
-        ([labelText, value]) => `<div class="item">
-          <div class="k"><span class="axis">${labelText}</span>${
-            value != null ? `<span class="pp">· ${Math.round(Number(value))} pp</span>` : ""
-          }</div>
-          <div class="v"></div>
-        </div>`
-      )
-      .join("");
-    legend.innerHTML = [
-      ...["aim", "speed", "reading"].map((axis) => {
-        const labelText = axis.toUpperCase();
-        const ppValue = skills.pp?.[axis] != null ? `${Math.round(skills.pp[axis])} pp` : "";
-        return `<div class="item">
-          <div class="k"><span class="axis">${labelText}</span>${ppValue ? `<span class="pp">· ${ppValue}</span>` : ""}</div>
-          <div class="v">${pct(shares[axis])}</div>
-        </div>`;
-      }),
-      extraLegend,
-    ].join("");
-
-    note.textContent =
-      `按 ${skills.sample ?? "—"} 条最佳成绩加权，偏向 ${dominant.toUpperCase()}。ACC PP 和 BONUS 单列。` +
-      (skills.proxy ? "演示数据用难度代理。" : "");
+    const items = Object.entries(names).map(([axis, name]) => {
+      const weight = skills.pp?.[axis];
+      const value = weight == null ? "—" : fmtPp(weight) + " pp";
+      return `<div class="item ${axis}"><span>${name}</span>
+        <strong>${(shares[axis]*100).toFixed(2)}%</strong><span>${value}</span></div>`;
+    });
+    items.push(`<div class="item extras"><span>准确率分量</span>
+      <strong>${fmtPp(skills.accuracy_pp)} pp</strong></div>`);
+    legend.innerHTML = items.join("");
+    note.textContent = `按 ${skills.sample ?? "—"} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。` +
+      (skills.proxy ? "演示使用合成成绩。" : "");
   }
 
   function renderTags(data) {
@@ -1137,145 +1040,6 @@
       `占比 = 含该 tag 的图数 / Top200 总图数（空 tags 计入分母）。`;
   }
 
-  function renderMonthlyPp(series) {
-    const container = $("#monthly-chart");
-    if (!series.length) {
-      container.innerHTML = '<p class="muted tiny">暂无可用成绩日期</p>';
-      return;
-    }
-
-    const width = 900;
-    const height = 250;
-    const padL = 52;
-    const padR = 18;
-    const padT = 16;
-    const padB = 30;
-    const plotW = width - padL - padR;
-    const plotH = height - padT - padB;
-
-    const monthlyTotal = (item) => {
-      const base = Number(item.pp) || 0;
-      if (item.bonus_pp != null) return base;
-      // Old cached series stored only the weighted sum; add the official bonus.
-      const maps = Math.min(1000, Number(item.scores) || 0);
-      return base + 416.6667 * (1 - 0.995 ** maps);
-    };
-    const values = series.map(monthlyTotal);
-    const rawMin = Math.min(...values);
-    const rawMax = Math.max(...values);
-    const span = rawMax - rawMin || 1;
-    const yMin = Math.max(0, rawMin - span * 0.15);
-    const yMax = rawMax + span * 0.15;
-
-    const xAt = (index) =>
-      series.length === 1
-        ? padL + plotW / 2
-        : padL + (index / (series.length - 1)) * plotW;
-    const yAt = (value) => padT + (1 - (value - yMin) / (yMax - yMin)) * plotH;
-
-    const points = values.map((value, index) => [xAt(index), yAt(value)]);
-    const line = points
-      .map((point, index) => `${index ? "L" : "M"}${point[0].toFixed(1)},${point[1].toFixed(1)}`)
-      .join(" ");
-    const area = `${line} L${points[points.length - 1][0].toFixed(1)},${padT + plotH} L${points[0][0].toFixed(1)},${padT + plotH} Z`;
-
-    const yTicks = 4;
-    const yGrid = Array.from({ length: yTicks + 1 }, (_, index) => {
-      const value = yMin + ((yMax - yMin) / yTicks) * index;
-      const y = yAt(value);
-      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="#242836" stroke-width="1"/>
-        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#6f7689" font-size="9">${Math.round(value)}</text>`;
-    }).join("");
-
-    const labelEvery = Math.max(1, Math.ceil(series.length / 8));
-    const xLabels = series
-      .map((item, index) => {
-        if (index % labelEvery !== 0 && index !== series.length - 1) return "";
-        return `<text x="${xAt(index).toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#6f7689" font-size="9">${esc(item.month)}</text>`;
-      })
-      .join("");
-
-    const dots = points
-      .map(
-        (point, index) =>
-          `<circle cx="${point[0].toFixed(1)}" cy="${point[1].toFixed(1)}" r="2.6" fill="#66ccff">
-             <title>${esc(series[index].month)}: ${values[index].toFixed(1)} pp（${series[index].scores ?? 0} 张图）</title>
-           </circle>`
-      )
-      .join("");
-
-    container.innerHTML = `
-      <div class="chart-tip hidden"></div>
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="月度 Top200 pp">
-        ${yGrid}${xLabels}
-        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#343849" stroke-width="1"/>
-        <path d="${area}" fill="rgba(102,204,255,0.12)"/>
-        <path d="${line}" fill="none" stroke="#66ccff" stroke-width="2"/>
-        ${dots}
-        <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}"
-          stroke="#ff66aa" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
-        <circle class="hover-dot" cx="0" cy="0" r="4" fill="#ff66aa" stroke="#fff"
-          stroke-width="1.5" visibility="hidden"/>
-      </svg>`;
-
-    const svg = container.querySelector("svg");
-    const tip = container.querySelector(".chart-tip");
-    const hoverLine = container.querySelector(".hover-line");
-    const hoverDot = container.querySelector(".hover-dot");
-
-    const nearestIndex = (cursorX) => {
-      let best = 0;
-      let bestDistance = Infinity;
-      points.forEach((point, index) => {
-        const distance = Math.abs(point[0] - cursorX);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = index;
-        }
-      });
-      return best;
-    };
-
-    container.onmousemove = (event) => {
-      const rect = svg.getBoundingClientRect();
-      const cursorX = ((event.clientX - rect.left) / rect.width) * width;
-      const index = nearestIndex(cursorX);
-      const [px, py] = points[index];
-
-      hoverLine.setAttribute("x1", px);
-      hoverLine.setAttribute("x2", px);
-      hoverLine.setAttribute("visibility", "visible");
-      hoverDot.setAttribute("cx", px);
-      hoverDot.setAttribute("cy", py);
-      hoverDot.setAttribute("visibility", "visible");
-
-      const item = series[index];
-      const maps = Math.min(1000, Number(item.scores) || 0);
-      const bonus =
-        item.bonus_pp != null
-          ? Number(item.bonus_pp)
-          : 416.6667 * (1 - 0.995 ** maps);
-      const weighted =
-        item.weighted_pp != null
-          ? Number(item.weighted_pp)
-          : Number(item.pp) || 0;
-      tip.textContent =
-        `${item.month} · ${values[index].toFixed(1)} pp` +
-        `（加权 ${weighted.toFixed(1)} + bonus ${bonus.toFixed(1)}，${item.scores ?? 0} 张图）`;
-      tip.classList.remove("hidden");
-      const localX = event.clientX - rect.left;
-      const localY = event.clientY - rect.top;
-      const tipWidth = tip.offsetWidth || 90;
-      tip.style.left = `${Math.min(Math.max(4, localX + 12), rect.width - tipWidth - 4)}px`;
-      tip.style.top = `${Math.max(4, localY - 28)}px`;
-    };
-    container.onmouseleave = () => {
-      tip.classList.add("hidden");
-      hoverLine.setAttribute("visibility", "hidden");
-      hoverDot.setAttribute("visibility", "hidden");
-    };
-  }
-
   function rankHistoryPairs(data) {
     const history = (data.rank_history || []).map(Number);
     let dates = (data.rank_history_dates || []).map(String);
@@ -1291,17 +1055,6 @@
     return history
       .map((rank, index) => [dates[index] || String(index + 1), rank])
       .sort((a, b) => a[0].localeCompare(b[0]));
-  }
-
-  function renderTrend(data, isLocal = false) {
-    const pairs = rankHistoryPairs(data);
-    const card = $("#trend-card");
-    if (isLocal || pairs.length < 2) {
-      card.classList.add("hidden");
-      return;
-    }
-    card.classList.remove("hidden");
-    renderRankChart(pairs.map((pair) => pair[1]), $("#trend-chart"), pairs.map((pair) => pair[0]));
   }
 
   function renderDistribution(values, container, unit = "") {
@@ -1499,53 +1252,6 @@
     renderBars($("#mods-breakdown"), singleRows, "mod", "share");
   }
 
-  function renderRankChart(history, container, dates = []) {
-    const parsed = history.map((value, index) => ({
-      value: Number(value),
-      date: dates[index] || String(index + 1),
-    }));
-    const points = parsed.filter((point) => Number.isFinite(point.value) && point.value > 0);
-    const values = points.map((point) => point.value);
-    const labels = points.map((point) => point.date);
-    if (values.length < 2) {
-      container.innerHTML = '<p class="muted tiny">无排名历史</p>';
-      return;
-    }
-    const w = 560;
-    const h = 170;
-    const padX = 10;
-    const padY = 16;
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const span = max - min || 1;
-    const x = (i) => padX + (i / (values.length - 1)) * (w - padX * 2);
-    const y = (v) => padY + ((v - min) / span) * (h - padY * 2);
-
-    const line = values
-      .map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`)
-      .join(" ");
-    const area = `${line} L${x(values.length - 1).toFixed(1)},${h - padY} L${x(0).toFixed(1)},${h - padY} Z`;
-
-    container.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" role="img" aria-label="排名走势">
-        <defs>
-          <linearGradient id="rankFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="rgba(255,102,170,0.30)"/>
-            <stop offset="100%" stop-color="rgba(255,102,170,0)"/>
-          </linearGradient>
-        </defs>
-        <path d="${area}" fill="url(#rankFill)"/>
-        <path d="${line}" fill="none" stroke="#ff66aa" stroke-width="2"/>
-        <text x="${padX}" y="11" fill="#99a1b7" font-size="9">#${fmtInt(min)} (best)</text>
-        <text x="${w - padX}" y="11" fill="#6f7689" font-size="9" text-anchor="end">最近</text>
-        ${Array.from({ length: Math.min(4, labels.length) }, (_, tick) => {
-          const index = Math.round((tick * (labels.length - 1)) / Math.max(1, Math.min(4, labels.length) - 1));
-          const anchor = tick === 0 ? "start" : tick === Math.min(4, labels.length) - 1 ? "end" : "middle";
-          return `<text x="${x(index).toFixed(1)}" y="${h - 2}" fill="#6f7689" font-size="9" text-anchor="${anchor}">${esc(labels[index])}</text>`;
-        }).join("")}
-      </svg>`;
-  }
-
   function renderPpDiff(plays) {
     const note = $("#pp-diff-note");
     const diffs = plays
@@ -1621,7 +1327,7 @@
             : `<span class="map-title">${esc(p.title)}</span>`;
 
         const search = [p.title, p.artist, p.version, p.beatmap_id, mods, platform].join(" ").toLowerCase();
-        return `<tr data-search="${esc(search)}">
+        return `<tr data-position="${esc(p.position)}" data-search="${esc(search)}">
           <td class="num">${esc(p.position)}</td>
           <td>
             ${mapTitle}
@@ -1675,7 +1381,7 @@
       }
       state.reconcile = report;
       const skills3 = computeSkills3FromReport(report.rows || []);
-      if (skills3) {
+      if (skills3 && !data.skills3) {
         skills3.bonus_pp = data.career?.bonus_pp ?? 0;
         renderSkills3(skills3);
       }
@@ -1786,6 +1492,8 @@
       if (event.target === $("#map-search") && event.target.value) {
         event.target.value = "";
         filterMaps();
+      } else if (state.view === "dashboard" && profile.comparingPlayer()) {
+        profile.close();
       } else if (state.view === "error" && state.data) resumeResults();
       else if (state.view === "home") homeHint();
       else renderHome();

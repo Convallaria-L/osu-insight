@@ -24,6 +24,36 @@ Windows x64 用户请完整解压压缩包，双击 `osu-insight.exe`。保留�
 - 用 **筛选成绩** 在一个窗口选择平台、必含与排除模组。**重置** 只清空当前草稿，**应用筛选** 后才会重算。`Esc` 取消编辑，结果卡上的 **清除** 移除已应用条件。筛选结果与完整 Top 200 分开显示。
 - 本地玩家下拉菜单可以切换玩家或 **重新扫描所有玩家**。**仅官方计分** 和 **包含全部成绩** 使用各自的分析结果。平时点 **刷新** 只重算当前玩家。
 
+## 玩家主页与技能对比
+
+主页保留本人的总 pp、排名、准确率、走势和技能构成。在线头像和封面加载失败时使用自带图案。本地成绩优先展示月度 Top 200 pp，缺少历史数据时显示最佳成绩的 pp 分布。点击代表成绩可跳转到表格中的原始记录。
+
+**技能构成**始终画当前玩家。把瞄准、速度和读图的加权 pp 分别除以三项之和，得到各自的占比。准确率分量和奖励 pp 单列。占比更高说明该项在自身构成中占得更多，比较实际分量可选「加权 pp」。
+
+### 同水平
+
+**技能对比**默认展示同水平玩家的分布。在全球排名中取前后各 50 名，排除本人。例如全球第 180 名对应第 130 至 230 名。全球前 50 名使用第 1 至 101 名，排除本人后仍有 100 个位置。每人和每个名次最多计入一次。找不到的名次保留空缺。
+
+- 柱高表示落在该区间的人数。三项共用横轴范围。悬停查看区间和人数，网页版也可聚焦图形后按左右方向键。
+- 圆点标出本人，竖线标出样本中位数，色带覆盖第 25 至第 75 百分位。四分位数按每人一个值做线性插值。
+- 「高于人数」按当前单位统计严格低于本人显示值的样本人数，持平不计。例如 83 / 100 表示本人的这一项高于 100 位参考玩家中的 83 位。只适用于当前样本。
+- 参考玩家须与本人计分范围和算法代次一致，至少有 20 条成绩可计算三项分量，覆盖率不低于可用最佳成绩的 80%。不足 3 人时不绘制分布，少于 10 人会提示样本较少。
+- 「样本详情」列出名次、三项数值、总 pp、覆盖条数、来源和日期。点名字可以直接和该玩家比较。演示中的排名、成绩和 100 位参考玩家为合成示例，与真实分析隔离。
+
+### 获取数据
+
+打开对比时先读本机分析和缓存。**联网补充样本**才会查询排行榜、读取其他玩家的公开最佳成绩，并用随附的 pp 引擎计算分量。需要绑定 osu! API。可用样本达到 3 人后会逐步显示结果。首次可能下载较多缺失的 `.osu` 谱面文件，每人至多读取 200 条最佳成绩。可点 **停止计算**，下次会复用已完成的样本。切换到指定玩家或打开新分析也会停止当前批次。
+
+- 同水平按分析时的全球排名匹配。官方[排行榜接口](https://osu.ppy.sh/docs/index.html#get-ranking)有[翻页上限](https://github.com/ppy/osu-web/blob/master/app/Http/Controllers/RankingController.php)。全球前 10,000 名以外，如本地区榜可查，仅补充该榜上全球名次仍在目标区间内的玩家。地区名次不参与匹配。能取得的样本可能少于 100 人，也可能偏向同一地区。
+- 每个参考玩家只保存对比用的摘要，不替换主页分析。补充时会复用 24 小时内、玩家 ID 和全球名次均匹配的有效摘要。已有数据来自不同时间，名单中可核对日期。
+- 本地「仅官方计分」缺少全球排名时，可以用已有同账号资料或点 **查询排名并比较** 联网按 ID 匹配。个人技能仍按本地成绩计算。「包含全部成绩」只和采用相同范围的本地分析比较。没有全球排名时仍可用指定玩家。
+
+### 指定玩家
+
+在技能对比卡片切到 **指定玩家**，选择已分析的玩家，或输入用户名、`@用户名`、ID、osu! 玩家主页链接。先查缓存，未命中时可点 **联网查询**。对方不受全球名次范围限制。彩条是本人，灰条是对方。差值为本人减去对方，单位分别是 pp 和百分点。按 `Esc` 返回同水平分布。
+
+![指定玩家的三项技能差异](docs/comparison-player.png)
+
 ## 快速开始（源码）
 
 ```powershell
@@ -43,7 +73,7 @@ python -m venv .venv
 - 目录改变后，下次本地分析重新识别玩家。数据库没有更新时直接读取缓存。缺失的谱面可能需要联网下载。本地分析和演示无需 API 凭据。发布包不含玩家数据库、凭据或 `.osu` 谱面文件。
 - Windows 版默认在 `%LOCALAPPDATA%\osu-insight` 保存设置、缓存和日志。可在启动前指定 `OSU_INSIGHT_HOME` 使用独立目录。不要分享 `settings.json`、`.env` 或个人数据库。
 - 桌面版通过 `app/local_api.py` 进程内调用分析服务，无需启动 HTTP 服务。运行 `osu-insight.exe --web` 可选用本机浏览器前端。两端共享 `app/services.py` 和 `app/jobs.py`。
-- `osu-insight.exe --qt-selftest <目录>` 在临时数据库里跑演示分析和模组筛选，输出首页、设置、概览、Top 200、筛选窗口截图。已有本地数据时还会输出本地页，请留意截图中的路径和玩家信息。
+- `osu-insight.exe --qt-selftest <目录>` 在临时数据库里跑演示分析和模组筛选，输出首页、设置、概览、同水平分布、指定玩家、Top 200、筛选窗口和结果截图。已有本地数据时还会输出本地页，请留意截图中的路径和玩家信息。
 
 ### 构建 Windows 程序
 
@@ -76,7 +106,7 @@ python -m venv .venv
 
 ### 外观与语言
 
-桌面版左上角支持深色和浅色主题，也可在简体中文、繁體中文和 English 之间切换。偏好保存在 `settings.json`，切换时保留当前任务和筛选条件。浏览器版以简体中文显示。
+桌面版右上角支持深色和浅色主题，也可在简体中文、繁體中文和 English 之间切换。偏好保存在 `settings.json`，切换时保留当前任务和筛选条件。浏览器版以简体中文显示。
 
 ## 分析真实玩家
 
@@ -116,6 +146,9 @@ python -m venv .venv
 | `POST` | `/api/v1/players/{user}/analyze?demo=false` | 创建分析任务；`demo=true` 用演示数据 |
 | `GET` | `/api/v1/jobs/{job_id}` | 任务状态 / 进度 / 错误 |
 | `GET` | `/api/v1/players/{user}` | 最近一次分析结果 |
+| `POST` | `/api/v1/comparisons` | 创建对比任务。请求体填写 `source`（api / local / demo）、`player`（字符串 ID）、`kind`（peers / player）。可传 `mode`、分析时间 `stamp`、指定对象 `target` 和 `online`（默认 false） |
+| `GET` | `/api/v1/comparisons/{id}` | 读取进度与阶段性分布，完成后返回两种单位的结果或不可比原因 |
+| `DELETE` | `/api/v1/comparisons/{id}` | 停止任务并释放临时结果，保留已经计算的玩家摘要 |
 | `GET` | `/api/v1/local?mode=official\|all` | 本地 lazer 分析；`official` 仅官网计分，`all` 包含不可计成绩 |
 | `GET` | `/api/v1/local/players` | 本地 player 列表（id / username / 成绩数） |
 | `GET` | `/api/v1/local?player=<id>&mode=...` | 指定 player 的分析 |
@@ -143,6 +176,7 @@ app/
   db.py                SQLite 访问 + schema 初始化
   ingest.py            API → Bundle（含难度缓存）
   jobs.py              异步分析任务
+  comparison.py        对比任务、排行榜取样与摘要缓存
   demo.py              演示 Bundle 加载
   osu/
     auth.py            token + RateLimiter
@@ -153,6 +187,7 @@ app/
     related_tags.py    beatmap related_tags 缓存读取
   analysis/
     features.py        单成绩特征
+    comparison.py      邻近名次、分布统计与指定玩家比较
     skills3.py         三维 pp 分量聚合、三元图与 ACC 分量拆分
     monthly.py         月度 Top200 pp 曲线（加权和 + bonus）
     pp_components.py   API 分析时补算 pp_aim / pp_speed / pp_reading
@@ -160,15 +195,18 @@ app/
     pipeline.py        分析结果组装
 desktop/               原生桌面 UI（PySide6/Qt Widgets）
   app.py               应用入口、错误对话框、离屏自检截图
-  main_window.py       主窗口 / 页面 / 表格 / 全部卡片
+  main_window.py       主窗口、页面与表格
+  profile.py           玩家头图、技能环图、走势与代表成绩
+  comparison.py        同水平分布与指定玩家对比
+  artwork.py           内置图案和玩家图片缓存
   widgets.py           卡片、pill、模组图标、雷达图、柱状图、折线图、分布图
   mod_dialog.py        平台与模组联合筛选窗口
   setup_dialog.py      凭据与本地目录设置
-  navigation.py        玩家输入解析与分析任务状态
+  navigation.py        分析任务状态与玩家输入接口
   theme.py             深色/浅色配色与 QSS
   i18n.py              界面翻译（英文表 + 后端消息模式）
   i18n_tw.py           生成的简→繁字符表（开发时由 scripts/generate_i18n_tw.py 生成）
-web/                   可选浏览器前端（index.html / style.css / app.js；icons/mods/ 59 个模组图标）
+web/                   可选浏览器前端。profile.js 和 profile.css 负责主页及对比，art/ 存放共享图案
 tools/
   osu-pp-bridge/       官方 C# 引擎 POC（ppy.osu.Game 2026.1204.0）
 scripts/
@@ -415,7 +453,7 @@ API 模式读取缓存时也会立即应用最新 tags 缓存（例：mrekk 的 
 - **粉色圆点 = 曲线峰值**，标注 `峰值 x · y%`（横坐标值 + 占比）；
 - 鼠标悬停曲线时显示该位置的 `x（SR/pp） · y（占比%）`。
 
-排名走势只在 API 模式显示；**本地成绩已删除该卡片**（本地没有 rank_history）。API 的排名走势横轴是日期，按从旧到新排列。PP/SR 分布两种模式都有，中位数虚线旁已标注数值；API 只展示 Top 200 单栏（桌面版与网页版一致）。
+排名走势按日期从旧到新排列。本地成绩缺少排名历史时，主页显示月度 Top 200 pp 或单曲 pp 分布。两种模式都可查看 pp 和 SR 分布，API 分析只展示 Top 200。
 
 ## 前端路由（可选浏览器版）
 
@@ -703,10 +741,10 @@ python scripts/reconcile_api.py --scores-json tests/fixtures/api_scores.json --o
 
 ## 重要限制
 
-- **API 配额**：官方要求 ≤60 请求/分钟，且不要对同一用户/谱面高于每分钟 1 次。本项目用全局 1 req/s + 缓存遵守。
+- **API 配额**　每个 API 客户端默认以每秒一次的间隔请求。联网对比任务串行运行，避免同时批量查询多组玩家。请遵守 [osu! API 使用限制](https://osu.ppy.sh/docs/index.html)。
 - **没有全量历史**：API 单人上限实测为 `best` 200 条、`recent` 100 条（offset 再深返回空），没有「列出全部成绩」的接口。应用只取 best 200（全部可得的最好成绩），不混入 recent。完整成绩只能来自本地存档（自己的账号）；历史 pp 曲线需要自己定期快照（`user_snapshots` 已建表）。
-- **没有排行榜 API**：`/rankings/*` 只有 kudosu；同分段百分位只能靠 data.ppy.sh 离线算。
-- **算法版本**：2026-07-03 官方 pp/SR 大改，rosu-pp 4.0.x 仍停在 2025-10 算法。所以**绝对 pp/SR 只信 API**，本地只做相对估算（Phase 2 的 FC 缺口会据此标注置信度）。
+- **排行榜覆盖**　同水平卡片只比较可获取且可计算的邻近玩家，无法保证每次有完整 100 人。
+- **算法版本**　在线总 pp 采用玩家资料。三项分量由本机官方引擎计算，可能受版本和谱面可用性影响。旧的 rosu-pp-py 实验仅供参考。
 - **data.ppy.sh 许可**：仅限统计分析与测试；公开部署前必须先联系 `contact@ppy.sh`。
 
 ## Roadmap
@@ -715,8 +753,8 @@ python scripts/reconcile_api.py --scores-json tests/fixtures/api_scores.json --o
 - [x] Phase 1：SQLite 缓存、Top 100 采集、三维 pp 三元图、Top Plays、演示模式
 - [x] 官方 C# 引擎 POC：`ppy.osu.Game 2026.1204.0`，公开成绩对账 0.00 pp
 - [x] 本地 lazer 接入：Realm → 官方引擎 → Top Plays 列
-- [x] 主界面：功能卡片入口 + hash 路由（其余功能占位）
-- [ ] Phase 2：快照趋势、稳定性、FC 缺口、近况/潜力 pp、双人对比
+- [x] 玩家主页、同水平分布、指定玩家对比与代表成绩跳转
+- [ ] Phase 2：快照趋势、稳定性、FC 缺口、近况/潜力 pp
 - [ ] Phase 3：图池推荐、人群百分位、Docker
 - [ ] Phase 4：本地 osu! DB / replay、多 ruleset
 

@@ -2,11 +2,12 @@
 
 Usage (development):
     python run_app.py
-    python run_app.py --port 8010 --no-browser
+    python run_app.py --web --port 8010 --no-browser
     python run_app.py --cli import-lazer --list-players
 
 Frozen EXE (PyInstaller):
-    osu-insight.exe                 -> sync resources, start server, open browser
+    osu-insight.exe                 -> sync resources and open the Qt desktop
+    osu-insight.exe --web           -> start the loopback server and open a browser
     osu-insight.exe --cli import-all --player 123   -> internal local import
 """
 

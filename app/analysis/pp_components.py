@@ -6,6 +6,8 @@ import subprocess
 import time
 from typing import Any, Callable
 
+import httpx
+
 from app.bridge import bridge_available, bridge_command
 from app.config import ROOT
 from app.ingest import Bundle
@@ -26,7 +28,13 @@ def _stats(score: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None) -> None:
+def enrich_bundle_pp_components(
+    bundle: Bundle,
+    progress: Progress | None = None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    map_client: httpx.Client | None = None,
+) -> None:
     """Attach official pp_aim / pp_speed / pp_reading to API scores.
 
     Local bundles already receive these fields from import_lazer.py. API best
@@ -61,7 +69,9 @@ def enrich_bundle_pp_components(bundle: Bundle, progress: Progress | None = None
                 stable_index = loaded
         except (OSError, json.JSONDecodeError):
             stable_index = None
-    maps = resolve_maps(beatmap_ids, index=stable_index)
+    maps = resolve_maps(beatmap_ids, index=stable_index, cancelled=cancelled, client=map_client)
+    if cancelled and cancelled():
+        return
     log.info(
         "resolved %d/%d beatmaps in %.1fs",
         len(maps),

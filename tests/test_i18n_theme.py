@@ -4,8 +4,6 @@ import ast
 import re
 from pathlib import Path
 
-import pytest
-
 from app import config
 
 # Non-UI literals that legitimately contain CJK.
@@ -15,7 +13,8 @@ IGNORED = {"一", "鿿"}
 def _cjk_literals() -> set[str]:
     root = Path(__file__).resolve().parents[1]
     literals: set[str] = set()
-    for name in ("widgets.py", "mod_dialog.py", "setup_dialog.py", "main_window.py", "app.py"):
+    for name in ("widgets.py", "mod_dialog.py", "setup_dialog.py", "main_window.py", "app.py",
+                 "profile.py", "comparison.py", "artwork.py"):
         tree = ast.parse((root / "desktop" / name).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):

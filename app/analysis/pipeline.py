@@ -295,6 +295,7 @@ def analyze(
             "username": bundle.user.get("username"),
             "country_code": bundle.user.get("country_code"),
             "avatar_url": bundle.user.get("avatar_url"),
+            "cover_url": bundle.user.get("cover_url"),
             "pp": _r(bundle.user.get("pp")),
             "global_rank": bundle.user.get("global_rank"),
             "country_rank": bundle.user.get("country_rank"),

@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
-from datetime import date, datetime, timedelta
 from functools import partial
 from html import escape
-from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QKeySequence,
     QPainter,
-    QPainterPath,
-    QPixmap,
     QRadialGradient,
     QShortcut,
 )
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -45,8 +39,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.analysis.mod_filter import split_mods, without_classic
-from app.config import ROOT, save_settings
-from desktop import theme, widgets
+from app.config import save_settings
+from desktop import profile, theme, widgets
+from desktop.artwork import ArtCache, HomeScene, artwork
+from desktop.comparison import ComparisonPanel
 from desktop.i18n import LANGUAGES, current_language, language_name, set_language, t_dynamic
 from desktop.i18n import t as tr
 from desktop.mod_dialog import ModFilterDialog
@@ -75,7 +71,7 @@ class _GlowBackground(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor(theme.BG))
+        painter.fillRect(self.rect(), QColor(theme.FLOOR))
         width, height = max(1, self.width()), max(1, self.height())
 
         def glow(cx: float, cy: float, radius: float, value: str) -> None:
@@ -141,12 +137,8 @@ class MainWindow(QMainWindow):
         self._sections_ready = False
         self._dashboard_dirty = False
         self._saved_scroll = (0, 0, 0)
-        # API avatar download / cache (local players keep the initials avatar).
-        self._network = QNetworkAccessManager(self)
-        self._avatar_label: QLabel | None = None
-        self._avatar_url = ""
-        self._avatar_pending: set[str] = set()
-        self._avatar_failed: set[str] = set()
+        self.art_cache = ArtCache(self)
+        self._profile_prefs = {}
 
         self.setWindowTitle("osu-insight")
         screen = self.screen().availableGeometry()
@@ -180,14 +172,19 @@ class MainWindow(QMainWindow):
             f"QWidget#topbar {{ background: {theme.TOPBAR_BG}; border-bottom: 1px solid {theme.LINE}; }}"
         )
         bar = QHBoxLayout(topbar)
-        bar.setContentsMargins(36, 12, 36, 12)
-        bar.setSpacing(12)
+        bar.setContentsMargins(26, 9, 26, 9)
+        bar.setSpacing(6)
         self.brand_button = _ClickableFrame()
         self.brand_button.setObjectName("brandWidget")
         self.brand_button.setCursor(Qt.CursorShape.PointingHandCursor)
         brand_layout = QHBoxLayout(self.brand_button)
         brand_layout.setContentsMargins(0, 0, 0, 0)
         brand_layout.setSpacing(8)
+        mark = QLabel()
+        mark.setPixmap(artwork("mark", 72).scaled(31, 31, Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.SmoothTransformation))
+        mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        brand_layout.addWidget(mark)
         brand_text = label(
             f"osu!<span style='color:{theme.PINK};'>insight</span>", role="brand"
         )
@@ -195,6 +192,8 @@ class MainWindow(QMainWindow):
         brand_layout.addWidget(brand_text)
         self.brand_button.clicked.connect(self._show_home)
         bar.addWidget(self.brand_button)
+        bar.addSpacing(12)
+        bar.addStretch()
 
         self.theme_button = QPushButton(self._theme_button_text())
         self.theme_button.setProperty("role", "topbarButton")
@@ -211,7 +210,6 @@ class MainWindow(QMainWindow):
         self.language_button.setToolTip(tr("界面语言"))
         self.language_button.setMenu(self._build_language_menu())
         bar.addWidget(self.language_button)
-        bar.addStretch(1)
         self.settings_button = QPushButton("设置")
         self.settings_button.setProperty("role", "topbarButton")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -228,12 +226,13 @@ class MainWindow(QMainWindow):
         self.nav = QFrame()
         self.nav.setObjectName("sectionBar")
         nav_row = QHBoxLayout(self.nav)
-        nav_row.setContentsMargins(36, 6, 36, 6)
-        nav_row.setSpacing(6)
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
         self.nav_buttons = {}
+        self._extra_nav = []
         for key, text in (
-            ("overview", "概览"), ("filter", "筛选结果"), ("skills", "三维技能"), ("mods", "Mods / Tags"),
-            ("trend", "趋势"), ("dist", "分布"), ("top", "Top 200"),
+            ("overview", "概览"), ("top", "Top 200"), ("compare", "技能对比"), ("skills", "三维技能"),
+            ("filter", "筛选结果"), ("mods", "Mods / Tags"), ("trend", "趋势"), ("dist", "分布"),
         ):
             button = QPushButton(tr(text))
             button.setProperty("role", "nav")
@@ -242,7 +241,10 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _, target=key: self._jump(target))
             self.nav_buttons[key] = button
             nav_row.addWidget(button)
-        nav_row.addStretch(1)
+        self.nav_more = self._button("更多 ▼", self._nav_menu, "topbarButton")
+        self.nav_more.setCheckable(True)
+        nav_row.addWidget(self.nav_more)
+        nav_row.addSpacing(6)
         self.filter_button = QPushButton(tr("筛选成绩"))
         self.filter_button.setProperty("role", "primarySmall")
         self.filter_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -250,7 +252,7 @@ class MainWindow(QMainWindow):
         nav_row.addWidget(self.filter_button)
         self._sections_ready = False
         self.nav.hide()
-        outer.addWidget(self.nav)
+        bar.insertWidget(2, self.nav)
 
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
@@ -351,7 +353,8 @@ class MainWindow(QMainWindow):
         page = self.stack.currentIndex()
         home_text = self.user_input.text()
         self._remember_scroll()
-        self._avatar_label = None
+        if hasattr(self, "comparison"):
+            self.comparison.timer.stop()
         self._dashboard_dirty = self.data is not None
         self._build_ui()
         self.user_input.setText(home_text)
@@ -379,7 +382,7 @@ class MainWindow(QMainWindow):
         return button
 
     def _build_home_page(self) -> QWidget:
-        page = QWidget()
+        page = HomeScene()
         row = QHBoxLayout(page)
         row.setContentsMargins(24, 16, 24, 16)
         panel = QWidget()
@@ -441,7 +444,7 @@ class MainWindow(QMainWindow):
         self.activity.setWidget(activity_list)
         self.activity_buttons = {}
         layout.addWidget(self.activity)
-        layout.addStretch(1)
+        layout.addStretch(2)
         return page
 
     def _build_loading_page(self) -> QWidget:
@@ -509,7 +512,7 @@ class MainWindow(QMainWindow):
         content = QWidget()
         content.setObjectName("pageRoot")
         self.dash_layout = QVBoxLayout(content)
-        self.dash_layout.setContentsMargins(40, 18, 40, 24)
+        self.dash_layout.setContentsMargins(28, 16, 28, 24)
         self.dash_layout.setSpacing(14)
         scroll.setWidget(content)
         self.dash_scroll = scroll
@@ -540,6 +543,9 @@ class MainWindow(QMainWindow):
                 self.map_search.clear()
             else:
                 self.top_table.setFocus()
+        elif (self.stack.currentWidget() is self.dashboard_page and self.comparison.isVisible()
+              and self.comparison.kind == "player"):
+            self.comparison.select("peers")
         elif self.stack.currentWidget() is self.error_page and self.data is not None:
             self._resume_dashboard()
         else:
@@ -890,20 +896,56 @@ class MainWindow(QMainWindow):
         self._sections[name] = card
         self.dash_layout.addWidget(card)
 
+    def _nav_menu(self):
+        menu = QMenu(self)
+        for key in self._extra_nav:
+            menu.addAction(self.nav_buttons[key].text(), partial(self._jump, key))
+        menu.exec(self.nav_more.mapToGlobal(self.nav_more.rect().bottomLeft()))
+        menu.deleteLater()
+        self._sync_nav()
+
+    def _fit_nav(self):
+        # Measure translated labels and keep important destinations within reach.
+        controls = (self.brand_button, self.theme_button, self.language_button,
+                    self.settings_button, self.close_button, self.filter_button)
+        budget = self.width() - sum(w.sizeHint().width() for w in controls) - 126
+        available = [
+            key for key in self.nav_buttons
+            if key in self._sections or (key == "filter" and self.filter_result is not None)
+        ]
+        used = sum(self.nav_buttons[key].sizeHint().width()+4 for key in available)
+        self._extra_nav = []
+        if used > budget:
+            budget -= self.nav_more.sizeHint().width() + 4
+            for key in ("trend", "dist", "mods", "skills", "filter", "compare"):
+                if used <= budget:
+                    break
+                if key in available:
+                    used -= self.nav_buttons[key].sizeHint().width() + 4
+                    self._extra_nav.insert(0,key)
+        self.nav_more.setVisible(bool(self._extra_nav))
+        for key, button in self.nav_buttons.items():
+            button.setVisible(key in available and key not in self._extra_nav)
+
     def _sync_nav(self) -> None:
         if not self._sections_ready:
             return
         scroll = self.dash_scroll.verticalScrollBar()
         current = "overview"
         for key, card in self._sections.items():
+            if key == "trend":
+                continue
             if card.y() <= scroll.value() + 24:
                 current = key
-        if current == "overview" and self.filter_card and self.filter_card.y() <= scroll.value() + 24:
+        if current == "overview" and "trend" in self._sections and self._sections["trend"].y() <= scroll.value() + 24:
+            current = "trend"
+        if current in {"overview", "trend", "compare"} and self.filter_card and self.filter_card.y() <= scroll.value() + 24:
             current = "filter"
         if scroll.value() and scroll.value() == scroll.maximum():
             current = "top"
         for key, button in self.nav_buttons.items():
             button.setChecked(key == current)
+        self.nav_more.setChecked(current in self._extra_nav)
 
     def _jump(self, key: str) -> None:
         if key == "filter":
@@ -929,7 +971,12 @@ class MainWindow(QMainWindow):
             self._saved_scroll = (0, 0, 0)
         # A filter belongs to a single analysis snapshot. Theme/language changes
         # keep that object, every new result (including recompute) invalidates it.
+        if hasattr(self, "comparison"):
+            self.comparison.timer.stop()
+            if payload is not self.data:
+                self.comparison.stop()
         if payload is not self.data:
+            self._profile_prefs = {}
             self._reset_filter()
             self._table_query = ""
             self._sort_key, self._sort_dir = "pp", -1
@@ -952,11 +999,28 @@ class MainWindow(QMainWindow):
         if self.current_kind == "local":
             self.dash_layout.addWidget(self._build_local_banner(payload))
 
-        # 2) player card
-        self._add_section("overview", self._build_player_card(payload))
-
-        # 3) metrics
-        self.dash_layout.addWidget(self._build_metrics(payload))
+        self._add_section("overview", profile.hero(
+            payload, self.current_kind, self.art_cache, self._refresh_current))
+        summaries = QWidget()
+        summary_row = QHBoxLayout(summaries)
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(14)
+        self.trend_preview = profile.TrendPreview(payload, self.current_kind == "local", self._profile_prefs)
+        self.skill_summary = profile.SkillSummary(
+            payload.get("skills3"), lambda: self._jump("skills"))
+        summary_row.addWidget(self.trend_preview, 7)
+        summary_row.addWidget(self.skill_summary, 5)
+        self._add_section("trend", summaries)
+        self.comparison = ComparisonPanel(
+            self.api, payload, self.current_kind, self._profile_prefs,
+            self._open_setup)
+        self.dash_layout.addWidget(self.comparison)
+        if not self.comparison.isHidden():
+            self._sections["compare"] = self.comparison
+        if payload.get("top_plays"):
+            self.dash_layout.addWidget(profile.highlights(
+                payload["top_plays"], self.current_kind, self.art_cache,
+                self._select_highlight, lambda: self._jump("top")))
 
         # 4) filter result (hidden unless applied)
         if self.filter_result:
@@ -971,13 +1035,7 @@ class MainWindow(QMainWindow):
         if payload.get("tag_frequencies"):
             self.dash_layout.addWidget(self._build_tags_card(payload))
 
-        # 7) charts
-        if self.current_kind == "local" and payload.get("monthly_pp"):
-            self._add_section("trend", self._build_monthly_card(payload))
-        # Local scores have no osu! profile rank history: no rank-trend card.
-        if self.current_kind != "local" and len(payload.get("rank_history") or []) >= 2:
-            self._add_section("trend", self._build_trend_card(payload))
-        self.nav_buttons["trend"].setVisible("trend" in self._sections)
+        # 7) distributions
         self._add_section("dist", self._build_dist_card(payload))
 
         # 8) top table
@@ -1069,225 +1127,32 @@ class MainWindow(QMainWindow):
         layout.addWidget(mode_frame)
         return frame
 
-    def _build_player_card(self, payload: dict) -> QWidget:
-        user = payload.get("user") or {}
-        career = payload.get("career") or {}
-        is_local = self.current_kind == "local"
-        frame = QFrame()
-        frame.setObjectName("playerCard")
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.setSpacing(16)
+    def _select_highlight(self, position: int) -> None:
+        self._jump("top")
+        table = self.top_table
+        for idx in range(table.rowCount()):
+            item = table.item(idx, 0)
+            if item.position != position:
+                continue
+            if table.isRowHidden(idx):
+                self.map_search.clear()
+            table.setFocus()
+            table.setCurrentCell(idx, 0)
+            table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+            item.setBackground(QColor(theme.PINK))
+            item.setForeground(QColor("#1a1320"))
 
-        avatar = QLabel(str(user.get("username") or "?")[:2].upper())
-        avatar.setFixedSize(58, 58)
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        avatar.setStyleSheet(
-            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #ff66aa, stop:1 #ff4f96);"
-            "border-radius: 16px; color:#170a10; font-size:21px; font-weight:800;"
-        )
-        avatar_url = str(user.get("avatar_url") or "") if not is_local else ""
-        self._avatar_label = avatar
-        self._avatar_url = avatar_url
-        if avatar_url and not self._apply_cached_avatar(avatar, avatar_url):
-            self._request_avatar(avatar_url)
-        layout.addWidget(avatar)
+            def clear(item=item):
+                item.setData(Qt.ItemDataRole.BackgroundRole, None)
+                item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
-        name_col = QVBoxLayout()
-        name_col.setSpacing(2)
-        name_row = QHBoxLayout()
-        name_row.setSpacing(8)
-        name_row.addWidget(label(str(user.get("username") or "—"), role="playerName"))
-        refresh = QPushButton(tr("刷新"))
-        refresh.setProperty("role", "topbarButton")
-        refresh.setToolTip(tr("重新计算各项数据"))
-        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh.clicked.connect(self._refresh_current)
-        if self.current_kind != "demo":
-            name_row.addWidget(refresh)
-        name_row.addStretch(1)
-        name_col.addLayout(name_row)
-        meta = payload.get("meta") or {}
-        if self.current_kind == "demo":
-            sub = tr("真实谱面 · 合成成绩")
-        else:
-            source = tr("本地成绩") if is_local else "osu! API"
-            generated = meta.get("generated_at")
-            try:
-                timestamp = datetime.fromisoformat(str(generated)).astimezone().strftime("%Y-%m-%d %H:%M")
-            except (ValueError, OSError, OverflowError):
-                timestamp = ""
-            sub = f"{source}  ·  {timestamp}" if timestamp else source
-        name_col.addWidget(label(sub, role="playerSub"))
-        layout.addLayout(name_col)
-        layout.addStretch(1)
+            QTimer.singleShot(1700, table, clear)
+            break
 
-        pp_col = QVBoxLayout()
-        pp_col.setSpacing(0)
-        headline = (
-            career.get("pp_total_estimate") or career.get("pp_recomputed") or user.get("pp")
-            if is_local
-            else user.get("pp")
-        )
-        pp_value = label(fmt_pp(headline), role="ppValue")
-        pp_value.setAlignment(Qt.AlignmentFlag.AlignRight)
-        pp_col.addWidget(pp_value)
-        pp_label = label("performance points", role="ppLabel")
-        pp_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        pp_col.addWidget(pp_label)
-        layout.addLayout(pp_col)
-
-        delta = career.get("pp_delta_pct")
-        if self.current_kind == "demo":
-            recon_text, recon_kind = tr("演示"), "warn"
-        elif is_local:
-            recon_text, recon_kind = tr("本地重算"), "default"
-        elif delta is None:
-            recon_text, recon_kind = tr("无法对账"), "warn"
-        elif abs(float(delta)) < 1.0:
-            recon_text, recon_kind = tr("官方 pp 已对齐"), "ok"
-        else:
-            recon_text, recon_kind = tr("对账偏差 Δ{delta}%", delta=f"{float(delta):.2f}"), "warn"
-        layout.addWidget(widgets.pill(recon_text, recon_kind, rounded=True))
-        return frame
-
-    # ------------------------------------------------------------------ avatars
-    @staticmethod
-    def _avatar_cache_path(url: str) -> Path:
-        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-        return ROOT / "data" / "avatars" / f"{digest}.img"
-
-    @staticmethod
-    def _rounded_avatar(source: QPixmap) -> QPixmap:
-        size, radius = 58, 16
-        scaled = source.scaled(
-            size,
-            size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        left = max(0, (scaled.width() - size) // 2)
-        top = max(0, (scaled.height() - size) // 2)
-        cropped = scaled.copy(left, top, size, size)
-        result = QPixmap(size, size)
-        result.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(result)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
-        painter.setClipPath(path)
-        painter.drawPixmap(0, 0, cropped)
-        painter.end()
-        return result
-
-    def _set_avatar_pixmap(self, label: QLabel, pixmap: QPixmap) -> None:
-        label.setText("")
-        label.setPixmap(self._rounded_avatar(pixmap))
-        label.setStyleSheet("background: transparent; border-radius: 16px;")
-
-    def _apply_cached_avatar(self, label: QLabel, url: str) -> bool:
-        path = self._avatar_cache_path(url)
-        if not path.exists():
-            return False
-        try:
-            data = path.read_bytes()
-        except OSError:
-            return False
-        pixmap = QPixmap()
-        if not pixmap.loadFromData(data):
-            return False
-        self._set_avatar_pixmap(label, pixmap)
-        return True
-
-    def _request_avatar(self, url: str) -> None:
-        if not url or url in self._avatar_pending or url in self._avatar_failed:
-            return
-        self._avatar_pending.add(url)
-        request = QNetworkRequest(QUrl(url))
-        request.setRawHeader(b"User-Agent", b"osu-insight/0.2")
-        if hasattr(request, "setTransferTimeout"):
-            request.setTransferTimeout(15000)
-        reply = self._network.get(request)
-        reply.finished.connect(lambda u=url, r=reply: self._on_avatar_reply(u, r))
-
-    def _on_avatar_reply(self, url: str, reply: QNetworkReply) -> None:
-        self._avatar_pending.discard(url)
-        try:
-            if reply.error() != QNetworkReply.NetworkError.NoError:
-                self._avatar_failed.add(url)
-                return
-            data = bytes(reply.readAll())
-            pixmap = QPixmap()
-            if not pixmap.loadFromData(data):
-                self._avatar_failed.add(url)
-                return
-            try:
-                path = self._avatar_cache_path(url)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-            except OSError:
-                pass
-            if url == self._avatar_url and self._avatar_label is not None:
-                try:
-                    self._set_avatar_pixmap(self._avatar_label, pixmap)
-                except RuntimeError:
-                    # The dashboard may have been rebuilt while the avatar was
-                    # downloading; the new card will use the cached file.
-                    pass
-        finally:
-            reply.deleteLater()
-
-    def _build_metrics(self, payload: dict) -> QWidget:
-        career = payload.get("career") or {}
-        is_local = self.current_kind == "local"
-        accuracy = career.get("accuracy")
-        items: list[tuple[str, str, str]] = [
-            (
-                "全球排名",
-                f"#{fmt_int(career.get('global_rank'))}" if career.get("global_rank") else "—",
-                f"{(payload.get('user') or {}).get('country_code') or tr('国家')} #{fmt_int(career.get('country_rank'))}"
-                if career.get("country_rank")
-                else "",
-            ),
-            (
-                "准确率",
-                f"{float(accuracy):.2f}%" if accuracy is not None else "—",
-                "每图最佳加权平均" if is_local else "玩家资料页",
-            ),
-            (
-                "游玩次数",
-                fmt_int(career.get("play_count_total", career.get("play_count"))),
-                tr(
-                    "计分成绩 {n} 条",
-                    n=fmt_int(career.get("scored_count", career.get("score_count"))),
-                ),
-            ),
-            (
-                "最高单曲 pp",
-                fmt_pp(career.get("top_play_pp")),
-                tr("Top20 平均 {sr}★", sr=career.get("avg_top_sr", "—")),
-            ),
-            (
-                "重算 pp", fmt_pp(career.get("pp_total_estimate")),
-                f"{fmt_pp(career.get('pp_recomputed'))} + {fmt_pp(career.get('bonus_pp'))} bonus",
-            ),
-            (
-                "最高 SR",
-                f"{career.get('max_sr')}★" if career.get("max_sr") else "—",
-                tr("有效成绩 {n} 条", n=fmt_int(career.get("score_count"))),
-            ),
-        ]
-        if career.get("global_rank") is None:
-            items.pop(0)
-
-        wrap = QWidget()
-        grid = QGridLayout(wrap)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        for index, (title, value, sub) in enumerate(items):
-            grid.addWidget(widgets.metric_card(title, value, sub), 0, index)
-            grid.setColumnStretch(index, 1)
-        return wrap
+    def closeEvent(self, event) -> None:
+        if hasattr(self, "comparison"):
+            self.comparison.stop()
+        super().closeEvent(event)
 
     def _prepare_skills3(self, payload: dict, skills3: dict) -> dict:
         """Normalise legacy cached payloads; the radar keeps pure 3-axis pp."""
@@ -1318,54 +1183,61 @@ class MainWindow(QMainWindow):
 
     def _build_skills_card(self, payload: dict) -> QWidget:
         frame, body = widgets.card("三维技能模型")
-        skills3 = payload.get("skills3")
-        if skills3:
-            skills3 = self._prepare_skills3(payload, skills3)
-        row = QHBoxLayout()
-        row.setSpacing(20)
-        radar = widgets.RadarChart()
-        radar.set_data(skills3)
-        row.addWidget(radar)
-
-        side = QVBoxLayout()
-        side.setSpacing(10)
-        if skills3:
-            shares = skills3.get("shares") or {}
-            pp = skills3.get("pp") or {}
-            for axis in ("aim", "speed", "reading"):
-                share = float(shares.get(axis) or 0)
-                axis_row = QFrame()
-                axis_row.setObjectName("skillRow")
-                axis_layout = QHBoxLayout(axis_row)
-                axis_layout.setContentsMargins(12, 7, 12, 7)
-                axis_layout.addWidget(label(axis.upper(), role="skillAxis"))
-                axis_layout.addWidget(label(f"· {fmt_pp(pp.get(axis))} pp", role="muted"))
-                axis_layout.addStretch(1)
-                percent = label(f"{share * 100:.0f}%", role="skillPct")
-                axis_layout.addWidget(percent)
-                side.addWidget(axis_row)
-            for extra_label, extra_key in (("ACC PP", "accuracy_pp"), ("BONUS", "bonus_pp")):
-                extra_row = QFrame()
-                extra_row.setObjectName("skillRow")
-                extra_layout = QHBoxLayout(extra_row)
-                extra_layout.setContentsMargins(12, 7, 12, 7)
-                extra_layout.addWidget(label(extra_label, role="skillAxis"))
-                extra_layout.addWidget(
-                    label(f"· {fmt_pp(skills3.get(extra_key))} pp", role="muted")
-                )
-                extra_layout.addStretch(1)
-                side.addWidget(extra_row)
-            note = tr(
-                "按 {n} 条最佳成绩加权，偏向 {dominant}。ACC PP 和 BONUS 单列。",
-                n=skills3.get("sample", "—"),
-                dominant=str(skills3.get("dominant", "")).upper(),
-            )
+        career = payload.get("career") or {}
+        raw = payload.get("skills3")
+        if raw:
+            skills = self._prepare_skills3(payload, raw)
+            row = QHBoxLayout()
+            row.setSpacing(26)
+            chart = widgets.RadarChart()
+            chart.set_data(skills)
+            chart.setFixedSize(246, 204)
+            row.addWidget(chart)
+            axes = QGridLayout()
+            axes.setHorizontalSpacing(18)
+            axes.setColumnStretch(0, 1)
+            axes.setVerticalSpacing(10)
+            for i, (axis, color) in enumerate(profile.colors().items()):
+                name = label(profile.AXIS_LABELS[axis], role="skillAxis")
+                name.setStyleSheet(f"color:{color}")
+                axes.addWidget(name, i, 0)
+                value = (skills.get("shares") or {}).get(axis, 0)
+                axes.addWidget(label(f"{value*100:.2f}%", role="numeric"), i, 1)
+                amount = fmt_pp((skills.get("pp") or {}).get(axis))
+                axes.addWidget(label(amount + " pp", role="legend"), i, 2, Qt.AlignmentFlag.AlignRight)
+            row.addLayout(axes, 4)
+            totals = QGridLayout()
+            totals.setHorizontalSpacing(10)
+            totals.setColumnStretch(0, 1)
+            for i, (key, val) in enumerate((
+                ("加权成绩", career.get("pp_recomputed")),
+                ("ACC PP", skills.get("accuracy_pp")),
+                ("Bonus", skills.get("bonus_pp")),
+                ("重算 pp", career.get("pp_total_estimate")),
+            )):
+                totals.addWidget(label(key, role="legend"), i, 0)
+                amount = label(fmt_pp(val) + " pp", role="skillPct")
+                if i == 3:
+                    amount.setStyleSheet(f"color:{theme.ACCENT}; font-size:18px; font-weight:700")
+                totals.addWidget(amount, i, 1, Qt.AlignmentFlag.AlignRight)
+            row.addLayout(totals, 3)
+            body.addLayout(row)
+            body.addWidget(label(tr("按 {n} 条最佳成绩加权。三项占比不含准确率和奖励，分量相加不等于总 pp。",
+                                    n=skills.get("sample", 0)), role="muted", wrap=True))
         else:
-            note = tr("三维分量数据不可用（缺少 pp 分量）。")
-        side.addWidget(label(note, role="tiny", wrap=True))
-        side.addStretch(1)
-        row.addLayout(side, 1)
-        body.addLayout(row)
+            body.addWidget(label("三维分量数据不可用（缺少 pp 分量）。", role="muted"))
+        extra = QHBoxLayout()
+        for title, text in (
+            ("游玩次数", fmt_int(career.get("play_count_total") or career.get("play_count"))),
+            ("最高单曲 pp", fmt_pp(career.get("top_play_pp"))),
+            ("最高 SR", str(career.get("max_sr") or "—") + "★"),
+            ("Top 20 平均 SR", str(career.get("avg_top_sr") or "—") + "★"),
+        ):
+            extra.addWidget(label(title, role="muted"))
+            extra.addWidget(label(text, role="skillPct"))
+            extra.addStretch()
+        body.addSpacing(7)
+        body.addLayout(extra)
         return frame
 
     def _build_mods_card(self, payload: dict) -> QWidget:
@@ -1437,60 +1309,6 @@ class MainWindow(QMainWindow):
                     total=fmt_int(total),
                     tagged=fmt_int(tagged),
                 ),
-                role="tiny",
-                wrap=True,
-            )
-        )
-        return frame
-
-    def _build_monthly_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("月度 Top200 pp")
-        chart = widgets.LineChart()
-        points = []
-        for item in payload.get("monthly_pp") or []:
-            month = str(item.get("month") or "")
-            points.append((month[2:].replace("-", "/") if len(month) >= 7 else month, float(item.get("pp") or 0)))
-        chart.set_series(points, color="blue", area=True)
-        body.addWidget(chart)
-        body.addWidget(
-            label(
-                "每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和，"
-                "并加上 bonus pp（416.6667 × (1 − 0.995^N)，N = 当月去重谱面数，最多 1000）。",
-                role="tiny",
-                wrap=True,
-            )
-        )
-        return frame
-
-    def _build_trend_card(self, payload: dict) -> QWidget:
-        frame, body = widgets.card("排名走势")
-        history = [int(v) for v in (payload.get("rank_history") or []) if v]
-        dates = [str(v) for v in (payload.get("rank_history_dates") or [])]
-        if len(dates) != len(history):
-            end = date.today()
-            generated = (payload.get("meta") or {}).get("generated_at")
-            if generated:
-                try:
-                    end = datetime.fromisoformat(str(generated).replace("Z", "+00:00")).date()
-                except ValueError:
-                    pass
-            dates = [
-                (end - timedelta(days=len(history) - 1 - index)).isoformat()
-                for index in range(len(history))
-            ]
-        points = sorted(zip(dates, history), key=lambda item: item[0])
-        chart = widgets.LineChart()
-        if len(points) >= 2:
-            chart.set_series(
-                [(day, float(value)) for day, value in points],
-                invert_y=True,
-                unit=tr(" 名"),
-                integer=True,
-            )
-        body.addWidget(chart)
-        body.addWidget(
-            label(
-                "来自 osu! 资料的 rank_history，按日期从旧到新排列；越低越好。",
                 role="tiny",
                 wrap=True,
             )
@@ -1836,6 +1654,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         if self._sections_ready and not self._dashboard_dirty:
+            self._fit_nav()
             self._apply_columns()
 
     def _full_columns(self) -> bool:
@@ -2144,7 +1963,8 @@ class MainWindow(QMainWindow):
     def _update_filter_button(self) -> None:
         text = tr("编辑筛选") if self.filter_result else tr("筛选成绩")
         self.filter_button.setText(text)
-        self.nav_buttons["filter"].setVisible(self.filter_result is not None)
+        if self._sections_ready:
+            self._fit_nav()
 
     def _remove_filter_card(self) -> None:
         if self.filter_card is not None:

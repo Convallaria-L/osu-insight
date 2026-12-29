@@ -5,22 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>osu! insight — 成绩与实力分析</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23ff66aa'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=20261229">
+  <link rel="stylesheet" href="/static/style.css?v=20261229b">
+  <link rel="stylesheet" href="/static/profile.css?v=20261229b">
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
 
   <header class="topbar">
-    <a class="brand" href="#/" id="brand">osu!<span>insight</span></a>
+    <a class="brand" href="#/" id="brand"><img alt="" width="30" height="30" src="/static/art/mark.svg">osu!<span>insight</span></a>
     <button id="setup-btn" class="ghost small" type="button" title="绑定 osu! API / 查看本地路径状态">设置</button>
     <button id="close-view" class="ghost small hidden" type="button" title="返回主页 (Ctrl+K)">返回主页</button>
     <nav id="sections" class="hidden" aria-label="分析结果">
       <div class="section-links">
         <button type="button" data-target="dashboard">概览</button>
+        <button type="button" data-target="trend-card" id="trend-jump">趋势</button>
+        <button type="button" data-target="comparison" id="compare-jump">技能对比</button>
         <button type="button" data-target="mod-result-card" class="hidden">筛选结果</button>
         <button type="button" data-target="skills">三维技能</button>
         <button type="button" data-target="mods">Mods / Tags</button>
-        <button type="button" data-target="trend-card" id="trend-jump">趋势</button>
         <button type="button" data-target="distributions">分布</button>
         <button type="button" data-target="top-plays">Top 200</button>
       </div>
@@ -91,25 +93,77 @@
         </div>
       </div>
 
-      <section class="card player-card">
-        <div id="player-avatar" class="avatar">?</div>
-        <div class="player-id">
-          <div class="player-name-row">
-            <div class="player-name" id="player-name">—</div>
-            <button id="player-refresh" class="ghost small" type="button" title="重新计算各项数据">刷新</button>
-          </div>
-          <div class="player-sub" id="player-sub">—</div>
+      <section class="profile-hero" aria-label="玩家资料">
+        <div id="cover-art" aria-hidden="true"></div>
+        <div id="player-avatar" class="portrait"></div>
+        <div class="identity">
+          <h1 id="player-name"></h1>
+          <span id="player-sub"></span>
+          <button id="player-refresh" class="quiet" type="button" title="重新计算各项数据">刷新</button>
         </div>
-        <div class="player-score">
-          <div class="player-pp">
-            <div class="pp-value" id="player-pp">—</div>
-            <div class="pp-label">performance points</div>
-          </div>
-        </div>
-        <div class="recon" id="recon">—</div>
+        <div id="profile-stats"></div>
       </section>
 
-      <section id="metrics" class="metrics"></section>
+      <div class="profile-grid">
+        <article class="card" id="trend-card">
+          <header class="profile-head">
+            <h2 id="trend-title">全球排名走势</h2>
+            <span id="trend-delta"></span>
+            <div class="switch" id="trend-period" role="group" aria-label="统计范围"></div>
+          </header>
+          <div id="trend-chart"></div>
+        </article>
+        <article class="card" id="mix-card">
+          <header class="profile-head">
+            <h2>技能构成</h2>
+            <button id="mix-details" class="quiet" type="button">技能详情 ›</button>
+          </header>
+          <div id="mix-display"></div>
+        </article>
+      </div>
+
+      <article id="comparison" class="card hidden">
+        <header class="profile-head">
+          <h2 id="comparison-title">技能对比</h2>
+          <div id="mix-mode" class="switch" role="group" aria-label="对比对象">
+            <button type="button" data-compare="peers" aria-pressed="true">同水平</button>
+            <button type="button" data-compare="player" aria-pressed="false">指定玩家</button>
+          </div>
+          <span class="muted tiny" id="comparison-info"></span>
+          <div class="switch" id="comparison-units" role="group" aria-label="比较单位">
+            <button type="button" data-unit="pp" aria-pressed="true">加权 pp</button>
+            <button type="button" data-unit="shares" aria-pressed="false">占比</button>
+          </div>
+          <button type="button" class="quiet" id="comparison-close" aria-controls="comparison-body" aria-expanded="true">收起</button>
+        </header>
+        <div id="comparison-body">
+        <form id="compare-form" class="hidden">
+          <select id="compare-choices" aria-label="已分析的玩家"></select>
+          <input id="compare-name" placeholder="用户名、玩家 ID 或 osu! 主页链接" aria-label="指定玩家" maxlength="300" autocomplete="off" spellcheck="false">
+          <button class="primary small" type="submit" id="compare-go">比较</button>
+        </form>
+        <div class="compare-progress">
+          <p role="status" id="compare-status"></p>
+          <button type="button" class="quiet hidden" id="compare-stop">停止计算</button>
+        </div>
+        <div id="compare-grid" aria-live="polite"></div>
+        <div class="compare-bottom">
+          <span id="compare-note" class="muted tiny"></span>
+          <button id="compare-online" class="primary small hidden" type="button">联网补充样本</button>
+          <button id="compare-bind" class="primary small hidden" type="button">绑定 API</button>
+        </div>
+        <details id="compare-details"><summary>样本详情</summary><div></div></details>
+        </div>
+      </article>
+
+      <article id="highlights" class="card">
+        <header class="profile-head">
+          <h2>代表成绩</h2>
+          <span class="muted tiny">每张谱面取最高 pp</span>
+          <button type="button" class="quiet" id="all-scores">Top 200</button>
+        </header>
+        <div id="highlight-list"></div>
+      </article>
 
       <article id="mod-result-card" class="card hidden">
         <header class="card-head">
@@ -144,11 +198,13 @@
             <div id="skill3" class="skill3"></div>
             <div class="radar-side">
               <div id="skill3-legend" class="skill-legend"></div>
-              <p id="skill3-note" class="tiny muted">
-                按 Top 200 每图最佳成绩的官方 pp 分量（Aim / Speed / Reading），
-                以 0.95^i 加权后归一化；中心点偏移表示倾向，不是百分位。
-                各项 pp 按占比分摊到表现分（含 accuracy 与 bonus）。
-              </p>
+              <p id="skill3-note" class="tiny muted"></p>
+            </div>
+          </div>
+          <div id="metrics"></div>
+          <div class="model-details"><div>
+            <span id="recon"></span>
+            <span id="model-note"></span>
             </div>
           </div>
         </article>
@@ -177,25 +233,6 @@
           </header>
           <div id="tag-bars" class="tag-bars"></div>
           <p id="tag-note" class="tiny muted"></p>
-        </article>
-
-        <article id="monthly-card" class="card monthly-card">
-          <header class="card-head">
-            <h2>月度 Top200 pp</h2>
-          </header>
-          <div id="monthly-chart" class="chart"></div>
-          <p class="tiny muted">
-            每月取截至当月全部成绩，按谱面去重后取 Top200，用 0.95^i 加权求和，并加上 bonus pp
-            （416.6667 × (1 − 0.995^N)，N = 当月去重谱面数，最多 1000）。
-          </p>
-        </article>
-
-        <article id="trend-card" class="card trend-card">
-          <header class="card-head">
-            <h2>排名走势</h2>
-          </header>
-          <div id="trend-chart" class="chart"></div>
-          <p class="tiny muted">来自 osu! 资料的 rank_history；越低越好。</p>
         </article>
 
         <article id="distributions" class="card dist-card">
@@ -347,6 +384,7 @@
       <div id="setup-foot" class="tiny muted"></div>
     </section>
   </dialog>
-  <script src="/static/app.js?v=20261229"></script>
+  <script src="/static/profile.js?v=20261229b"></script>
+  <script src="/static/app.js?v=20261229b"></script>
 </body>
 </html>

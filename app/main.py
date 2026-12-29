@@ -9,7 +9,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app import services
 from app import setup as setup_state
-from app.config import ROOT, save_settings, settings
+from app.comparison import ComparisonRequest, ComparisonTasks
+from app.config import APP_VERSION, ASSET_ROOT, save_settings, settings
 from app.db import Database
 from app.jobs import JobManager
 from app.osu.auth import OsuApiError, OsuAuthError, OsuNotFound
@@ -22,7 +23,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("osu_insight")
 
-WEB_DIR = ROOT / "web"
+WEB_DIR = ASSET_ROOT / "web"
 
 
 @asynccontextmanager
@@ -35,20 +36,22 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     app.state.client = client
     app.state.jobs = jobs
+    app.state.comparisons = ComparisonTasks(db, settings)
     log.info(
         "osu-insight ready | api_configured=%s | demo=%s | db=%s",
         client.configured,
-        (ROOT / "demo" / "bundle.json").exists(),
+        (ASSET_ROOT / "demo" / "bundle.json").exists(),
         settings.database_path,
     )
     try:
         yield
     finally:
+        app.state.comparisons.shutdown()
         await jobs.shutdown()
         await client.close()
 
 
-app = FastAPI(title="osu-insight", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="osu-insight", version=APP_VERSION, lifespan=lifespan)
 
 
 @app.exception_handler(OsuAuthError)
@@ -248,6 +251,25 @@ async def reconcile_report(user: str) -> dict:
 async def get_top_plays(request: Request, user: str) -> dict:
     payload = await get_player(request, user)
     return {"user": payload.get("user"), "top_plays": payload.get("top_plays", [])}
+
+
+@app.post("/api/v1/comparisons")
+async def compare_skills(request: Request, options: ComparisonRequest) -> dict:
+    try:
+        return request.app.state.comparisons.start(options)
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/comparisons/{key}")
+async def comparison_status(request: Request, key: str) -> dict:
+    return request.app.state.comparisons.read(key)
+
+
+@app.delete("/api/v1/comparisons/{key}")
+async def cancel_comparison(request: Request, key: str) -> dict:
+    request.app.state.comparisons.cancel(key)
+    return {"ok": True}
 
 
 @app.get("/api/v1/health")

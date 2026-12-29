@@ -11,9 +11,9 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from app.config import ROOT
+from app.config import ASSET_ROOT
 
-BRIDGE_DIR = ROOT / "tools" / "osu-pp-bridge"
+BRIDGE_DIR = ASSET_ROOT / "tools" / "osu-pp-bridge"
 DLL = BRIDGE_DIR / "bin" / "Debug" / "net10.0" / "osu-pp-bridge.dll"
 _EXE_CANDIDATES = (
     BRIDGE_DIR / "osu-pp-bridge.exe",

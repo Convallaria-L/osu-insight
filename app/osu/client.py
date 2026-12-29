@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import Settings
+from app.config import APP_VERSION, Settings
 from app.osu.auth import (
     OsuApiError,
     OsuNotFound,
@@ -29,7 +29,7 @@ class OsuClient:
             headers={
                 "Accept": "application/json",
                 "x-api-version": API_VERSION,
-                "User-Agent": "osu-insight/0.1 (local analysis)",
+                "User-Agent": f"osu-insight/{APP_VERSION} (local analysis)",
             },
         )
         self._tokens = TokenProvider(settings.osu_client_id, settings.osu_client_secret)
@@ -119,6 +119,14 @@ class OsuClient:
         else:
             path = f"/api/v2/users/{quote(ident, safe='@')}/osu"
         return await self._request("GET", path)
+
+    async def get_performance_ranking(self, page: int, country: str | None = None) -> list[dict]:
+        """Read one public osu!standard performance page, never crawl the leaderboard."""
+        params = {"cursor[page]": max(1, min(page, 200))}
+        if country:
+            params["country"] = country
+        data = await self._request("GET", "/api/v2/rankings/osu/performance", params=params)
+        return (data.get("ranking") or []) if isinstance(data, dict) else []
 
     async def get_beatmapset(self, beatmapset_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/api/v2/beatmapsets/{int(beatmapset_id)}")

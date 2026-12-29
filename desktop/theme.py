@@ -12,30 +12,33 @@ from __future__ import annotations
 PALETTES: dict[str, dict[str, str]] = {
     "dark": {
         "BG": "#0b0c10",
-        "PANEL": "#14161f",
-        "PANEL_DARK": "#101219",
-        "LINE": "#272b3a",
+        "FLOOR": "#11121e",
+        "ACCENT": "#ff81b5",
+        "AQUA": "#66dddc",
+        "PANEL": "#1c1d2d",
+        "PANEL_DARK": "#151624",
+        "LINE": "#303146",
         "TEXT": "#eef0f7",
-        "MUTED": "#99a1b7",
+        "MUTED": "#b1b3cc",
         "MUTED_DARK": "#7d859a",
-        "TICK": "#6f7689",
+        "TICK": "#9b9db7",
         "PINK": "#ff66aa",
         "PINK_SOFT": "#ff9ac6",
-        "GREEN": "#7ee787",
+        "GREEN": "#66e2ba",
         "YELLOW": "#ffd166",
         "RED": "#ff6b6b",
         "BLUE": "#66ccff",
-        "PURPLE": "#b388ff",
+        "PURPLE": "#b79aff",
         "MEDIAN": "#ffb86b",
         "TRACK": "#0e1017",
         "TRACK_BORDER": "#202432",
-        "GRID": "#242836",
+        "GRID": "#37394d",
         "GRID_V": "#1d202b",
         "AXIS": "#343849",
         "TABLE_HEAD": "#12141c",
-        "TOPBAR_BG": "rgba(11, 12, 16, 0.82)",
+        "TOPBAR_BG": "#1c1d2d",
         "INPUT_BG": "#0f1118",
-        "HOVER_BG": "#171a24",
+        "HOVER_BG": "#292b41",
         "HOVER_BORDER": "#3b4154",
         "CARD_A": "rgba(26, 29, 41, 0.90)",
         "CARD_B": "rgba(18, 20, 28, 0.92)",
@@ -54,8 +57,8 @@ PALETTES: dict[str, dict[str, str]] = {
         "DIST_BORDER": "rgba(39, 43, 58, 0.65)",
         "SKILL_ROW_BG": "rgba(10, 12, 18, 0.55)",
         "SKILL_ROW_BORDER": "rgba(39, 43, 58, 0.60)",
-        "RADAR_GRID": "#2a2e3d",
-        "RADAR_OUTLINE": "#4a2d40",
+        "RADAR_GRID": "#41435a",
+        "RADAR_OUTLINE": "#af6095",
         "RADAR_FILL": "rgba(255, 102, 170, 0.055)",
         "GLOW_PINK": "rgba(255, 102, 170, 0.14)",
         "GLOW_BLUE": "rgba(102, 204, 255, 0.10)",
@@ -63,13 +66,16 @@ PALETTES: dict[str, dict[str, str]] = {
     },
     "light": {
         "BG": "#f3f5fa",
+        "FLOOR": "#f2f3fa",
+        "ACCENT": "#b8306a",
+        "AQUA": "#087e7d",
         "PANEL": "#ffffff",
         "PANEL_DARK": "#f1f4fa",
         "LINE": "#dde3ee",
         "TEXT": "#1b2030",
         "MUTED": "#5f687c",
         "MUTED_DARK": "#6b7488",
-        "TICK": "#7b8497",
+        "TICK": "#626b82",
         "PINK": "#ff66aa",
         "PINK_SOFT": "#c2185b",
         "GREEN": "#197a3d",
@@ -182,19 +188,32 @@ QPushButton#brandButton {{
 QPushButton#brandButton:hover {{ background: transparent; }}
 
 QFrame#card {{
-  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {p['CARD_A']}, stop:1 {p['CARD_B']});
-  border: 1px solid {p['LINE']};
-  border-radius: 16px;
+  background: {p['PANEL']};
+  border: none;
+  border-radius: 14px;
 }}
+QFrame#profileTabs {{
+  background: {p['FLOOR']}; border: none; border-radius: 9px;
+}}
+QPushButton[role="smallTab"] {{
+  padding: 4px 10px; font-size: 12px; color: {p['MUTED']};
+  border: 1px solid transparent; border-radius: 7px;
+}}
+QPushButton[role="smallTab"]:checked {{
+  background: {p['SCROLL']}; color: {p['TEXT']}; font-weight: 650;
+}}
+QPushButton[role="smallTab"]:hover {{ color:{p['ACCENT']}; }}
+QPushButton[role="quiet"] {{
+  padding: 5px 7px; border-radius: 7px; border: 1px solid transparent;
+  color: {p['MUTED']}; font-size: 13px;
+}}
+QPushButton[role="quiet"]:hover {{ background: {p['HOVER_BG']}; color: {p['ACCENT']}; }}
+QLabel[role="legend"] {{ color: {p['MUTED']}; font-size:14px; }}
+QLabel[role="numeric"] {{ font-size: 17px; font-weight: 700; }}
 QFrame#metric {{
   background: {p['METRIC_BG']};
   border: 1px solid {p['LINE']};
   border-radius: 13px;
-}}
-QFrame#playerCard {{
-  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {p['CARD_A']}, stop:1 {p['CARD_B']});
-  border: 1px solid {p['LINE']};
-  border-radius: 16px;
 }}
 QFrame#localBanner {{
   background: {rgba(p['BLUE'], 0.07)};
@@ -320,7 +339,7 @@ QPushButton[role="localBig"] {{
   font-weight: 700;
   border-radius: 10px;
   border: 1px solid {p['LINE']};
-  background: transparent;
+  background: {p['PANEL']};
 }}
 QPushButton[role="localBig"]:hover {{
   border-color: {p['PINK']};
@@ -365,7 +384,9 @@ QPushButton[role="segment"]:checked {{
   font-weight: 750;
   background: {p['BLUE']};
 }}
-QPushButton[role="topbarButton"] {{ padding: 6px 12px; font-size: 12px; border-radius: 8px; }}
+QPushButton[role="topbarButton"] {{ padding: 6px 9px; font-size: 12px; border-radius: 8px; border: 1px solid transparent; color:{p['MUTED']}; }}
+QPushButton[role="topbarButton"]:hover {{ color: {p['TEXT']}; }}
+QPushButton[role="topbarButton"]:checked {{ color:{p['ACCENT']}; background:{p['HOVER_BG']}; }}
 QPushButton[role="topbarButton"]::menu-indicator {{ image: none; width: 0px; }}
 QPushButton[role="modPick"] {{
   padding: 0;
@@ -402,9 +423,9 @@ QPushButton[role="platform"]:checked {{
   border-color: {p['BLUE']};
   color: {p['BLUE']};
 }}
-QFrame#sectionBar {{ background: {p['PANEL_DARK']}; border-bottom: 1px solid {p['LINE']}; }}
+QFrame#sectionBar {{ background: transparent; border: none; }}
 QPushButton[role="nav"], QPushButton[role="inline"] {{
-  padding: 6px 13px;
+  padding: 7px 9px;
   font-size: 13px;
   font-weight: 600;
   border-radius: 8px;
@@ -414,8 +435,9 @@ QPushButton[role="nav"], QPushButton[role="inline"] {{
 QPushButton[role="inline"] {{ color: {p['PINK_SOFT']}; }}
 QPushButton[role="nav"]:hover {{ color: {p['TEXT']}; background: {p['HOVER_BG']}; }}
 QPushButton[role="nav"]:checked {{
-  color: {p['PINK_SOFT']};
-  background: {rgba(p['PINK'], 0.12)};
+  color: {p['TEXT']};
+  border-bottom: 3px solid {p['ACCENT']};
+  border-radius: 0px;
 }}
 QPushButton[role="activity"] {{
   color: {p['BLUE']};

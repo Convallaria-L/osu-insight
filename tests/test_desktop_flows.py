@@ -468,3 +468,134 @@ def test_sort_moves_existing_links_and_resizes_columns(window):
     win.columns_button.click()
     assert win.top_table.isColumnHidden(11)
     assert not win.top_table.isColumnHidden(10)
+
+
+def test_comparison_is_default_and_keeps_the_players_summary(window, analysis, tmp_path):
+    from PySide6.QtCore import QUrl
+
+    from app.comparison import ComparisonTasks
+    from app.db import Database
+    from desktop.comparison import Distribution, PairBars
+    from desktop.profile import Highlight, SkillRing
+
+    db = Database(str(tmp_path / "comparison.db"))
+    db.init()
+    db.upsert_user(analysis["user"])
+    db.save_analysis(analysis["user"]["id"], "profile", "test", analysis)
+    window.api.comparisons = ComparisonTasks(db, window.api.settings)
+    window.resize(900, 650)
+    show_demo(window)
+    panel = window.comparison
+    wait_until(lambda: "job" not in panel.prefs)
+    assert panel.isVisible() and panel.buttons["peers"].isChecked()
+    assert window._sections["compare"] == panel
+    window._jump("compare")
+    assert window.nav_buttons["compare"].isChecked()
+    assert panel.units["pp"].isChecked()
+    assert "100/100" in panel.subtitle.text()
+    assert not panel.more.isVisible()
+    assert len(panel.findChildren(Distribution)) == 3
+    ring = window.skill_summary.findChild(SkillRing)
+    assert ring.isVisible()
+    panel.units["shares"].click()
+    assert panel.prefs["result"]["shares"][0]["base"] == 39.17
+    panel.members.click()
+    assert panel.listing.isVisible() and "Sample_100" in panel.listing.toPlainText()
+    panel.listing.anchorClicked.emit(QUrl("peer:100"))
+    wait_until(lambda: "job" not in panel.prefs)
+    assert panel.kind == "player" and panel.choices.currentData() == "Sample_100"
+    panel.choose(0)
+    wait_until(lambda: "job" not in panel.prefs)
+    panel.select("peers")
+    wait_until(lambda: "job" not in panel.prefs)
+    panel.hide_button.click()
+    assert not panel.body.isVisible()
+    panel.buttons["player"].click()
+    wait_until(lambda: "job" not in panel.prefs)
+    assert panel.choices.isVisible() and not panel.target.isVisible()
+    panel.choose(1)
+    wait_until(lambda: "job" not in panel.prefs)
+    assert panel.prefs["result"]["members"][0]["name"] == "Sora"
+    assert len(panel.findChildren(PairBars)) == 3
+    assert window.skill_summary.findChild(SkillRing) == ring
+    window._toggle_theme()
+    assert window.comparison.buttons["player"].isChecked()
+    assert window.comparison.units["shares"].isChecked()
+    assert window.comparison.choices.currentData() == "Sora"
+    QTest.qWait(30)
+    window.comparison.buttons["player"].setFocus()
+    QTest.keyClick(window.comparison.buttons["player"], Qt.Key.Key_Escape)
+    wait_until(lambda: "job" not in window.comparison.prefs)
+    assert window.comparison.kind == "peers"
+    assert window.dash_scroll.horizontalScrollBar().maximum() == 0
+    window.trend_preview.ranges[30].click()
+    assert len(window.trend_preview.chart._points) == 31
+    window.map_search.setText("nothing matches")
+    pick = window.dashboard_page.findChildren(Highlight)[-1]
+    pick.click()
+    assert not window.map_search.text()
+    row = window.top_table.currentRow()
+    assert window.top_table.item(row, 0).position == pick.play["position"]
+
+
+def test_named_comparison_discards_late_results(window, analysis):
+    class Delayed:
+        def __init__(self):
+            self.pending = []
+            self.cancelled = []
+
+        def start(self, req):
+            self.pending.append(req)
+            return {"id": str(len(self.pending))}
+
+        def read(self, key):
+            return {"status": "running", "stage": "profile"}
+
+        def cancel(self, key):
+            self.cancelled.append(key)
+
+    api = window.api.comparisons = Delayed()
+    window.api.reconcile = lambda player: None
+    payload = deepcopy(analysis)
+    payload["meta"].update(demo=False, source="api")
+    payload["user"].update(username="Current", id=55, cover_url="", avatar_url="")
+    payload["top_plays"] = []
+    window._render_dashboard(payload)
+    panel = window.comparison
+    assert api.pending[0].kind == "peers" and not api.pending[0].online
+    panel.buttons["player"].click()
+    QTest.keyClicks(panel.target, "@Friend")
+    panel.lookup()
+    assert api.pending[-1].target == "@Friend" and not api.pending[-1].online
+    panel.fetch()
+    assert api.pending[-1].online
+    panel.buttons["peers"].click()
+    assert api.cancelled == ["1", "2", "3", "4"]
+    assert not api.pending[-1].target and not api.pending[-1].online
+    window.close()
+    assert api.cancelled[-1] == "5"
+
+
+def test_profile_art_is_optional_and_limited_to_official_hosts(qt, tmp_path, monkeypatch):
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    from desktop import artwork
+
+    monkeypatch.setattr(artwork, "ROOT", tmp_path)
+    cache = artwork.ArtCache(None)
+    pix = artwork.artwork("headphones", 96)
+    assert pix.size().width() == 96 and not pix.isNull()
+    data = QBuffer()
+    assert data.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert pix.save(data, "PNG")
+    addr = "https://a.ppy.sh/12345"
+    file = cache._file(addr)
+    file.parent.mkdir(parents=True)
+    file.write_bytes(bytes(data.data()))
+    assert not cache.load(addr).isNull()
+    assert artwork._decode(b"not an image").isNull()
+    assert artwork._decode(b"1"*(artwork.MAX_BYTES+1)).isNull()
+    for bad in ["http://a.ppy.sh/1", "https://example.org/a.ppy.sh/1",
+                "https://name@a.ppy.sh/1", "file:///C:/file.png", "https://a.ppy.sh:8080/2"]:
+        assert cache.load(bad).isNull()
+    assert not cache.pending

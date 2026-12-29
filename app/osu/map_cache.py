@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from uuid import uuid4
@@ -50,7 +51,7 @@ def cached_map(beatmap_id: int, index: dict[str, str] | None = None) -> Path | N
     return None
 
 
-def download_map(beatmap_id: int) -> Path | None:
+def download_map(beatmap_id: int, *, client: httpx.Client | None = None) -> Path | None:
     """Fetch one .osu into the download cache. Never raises.
 
     The website can transiently return 429/5xx or drop a connection when a
@@ -61,7 +62,8 @@ def download_map(beatmap_id: int) -> Path | None:
     content: bytes | None = None
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:
-            response = httpx.get(
+            request = client.get if client is not None else httpx.get
+            response = request(
                 f"https://osu.ppy.sh/osu/{beatmap_id}",
                 timeout=30,
                 headers={"User-Agent": USER_AGENT},
@@ -113,6 +115,8 @@ def resolve_maps(
     index: dict[str, str] | None = None,
     allow_download: bool = True,
     workers: int = DEFAULT_WORKERS,
+    cancelled: Callable[[], bool] | None = None,
+    client: httpx.Client | None = None,
 ) -> dict[int, Path]:
     """Resolve many beatmap ids, downloading the missing ones concurrently."""
     resolved: dict[int, Path] = {}
@@ -129,7 +133,14 @@ def resolve_maps(
         return resolved
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending)))) as pool:
-        futures = {pool.submit(download_map, beatmap_id): beatmap_id for beatmap_id in pending}
+        def resolve_one(beatmap_id):
+            if cancelled and cancelled():
+                return None
+            if client is not None:
+                return download_map(beatmap_id, client=client)
+            return download_map(beatmap_id)
+
+        futures = {pool.submit(resolve_one, beatmap_id): beatmap_id for beatmap_id in pending}
         for future in as_completed(futures):
             beatmap_id = futures[future]
             try:

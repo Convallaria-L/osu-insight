@@ -11,7 +11,7 @@ def create_application(argv: list[str] | None = None):
     from PySide6.QtGui import QFont, QIcon
     from PySide6.QtWidgets import QApplication
 
-    from app.config import ROOT, settings
+    from app.config import ASSET_ROOT, settings
     from desktop import i18n, theme
 
     theme.set_theme(getattr(settings, "theme", "dark"))
@@ -21,7 +21,7 @@ def create_application(argv: list[str] | None = None):
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 9))
     app.setStyleSheet(theme.qss())
-    icon_path = ROOT / "docs" / "osu-insight.ico"
+    icon_path = ASSET_ROOT / "docs" / "osu-insight.ico"
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
     return app
@@ -137,7 +137,26 @@ def selftest(out_dir: str) -> int:
                 _pump(app, 50)
             if window.stack.currentWidget() is not window.dashboard_page:
                 raise RuntimeError(window.error_label.text() or "Demo timed out")
+            def check_comparison(size: int) -> None:
+                deadline = monotonic() + 5
+                while window.comparison.prefs.get("job") and monotonic() < deadline:
+                    _pump(app, 40)
+                result = window.comparison.prefs.get("result") or {}
+                if len(result.get("members", [])) != size:
+                    raise RuntimeError(result.get("reason", "Skill comparison timed out"))
+
+            check_comparison(100)
             capture(window, "demo")
+            window.comparison.units["shares"].click()
+            capture(window, "shares")
+            window.comparison.buttons["player"].click()
+            check_comparison(0)
+            window.comparison.choose(1)
+            check_comparison(1)
+            capture(window, "comparison")
+            window.comparison.buttons["peers"].click()
+            check_comparison(100)
+            window.comparison.units["pp"].click()
             window._find_map()
             capture(window, "top")
 
@@ -153,6 +172,12 @@ def selftest(out_dir: str) -> int:
                 _pump(app, 30)
             if not dialog.filter_result:
                 raise RuntimeError(dialog.message.text() or "Mod filtering timed out")
+            window.filter_result = dialog.filter_result
+            window.mod_include, window.mod_exclude = dialog.include, dialog.exclude
+            window._render_dashboard(window.data)
+            _pump(app, 100)
+            window._jump("filter")
+            capture(window, "filter")
 
             players = api.local_players()
             if players:

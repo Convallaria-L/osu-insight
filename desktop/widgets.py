@@ -30,11 +30,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import ROOT
+from app.config import ASSET_ROOT
 from desktop import theme
 from desktop.i18n import t as tr
 
-ICON_DIR = ROOT / "web" / "icons" / "mods"
+ICON_DIR = ASSET_ROOT / "web" / "icons" / "mods"
 _ICON_CACHE: dict[str, QPixmap] = {}
 
 
@@ -328,20 +328,13 @@ class RadarChart(QWidget):
             painter.setBrush(QColor(theme.PINK))
             painter.drawEllipse(point, 7.0, 7.0)
 
-            label_text = (
-                f"{'+' if ox or oy else ''}"
-                f"{'AIM' if abs(oy) > abs(ox) * 0.6 else 'SPEED' if ox < 0 else 'READING'}"
-            )
-            if abs(ox) < 0.08 and abs(oy) < 0.08:
-                label_text = tr("居中")
-            painter.setPen(QColor(theme.BLUE))
-            painter.setFont(self._font(10))
-            painter.drawText(QPointF(point.x() + 10, point.y() - 8), label_text)
+            # The legend already gives exact shares. Keep the point unobscured.
 
         # center marker + label
         painter.setPen(QPen(QColor(theme.MUTED), 1.5))
         painter.setBrush(QColor(theme.INPUT_BG))
-        painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
+        if not share_values or abs(ox) + abs(oy) > .12:
+            painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
         painter.setPen(QColor(theme.MUTED))
         painter.setFont(self._font(9))
         painter.drawText(
@@ -350,7 +343,8 @@ class RadarChart(QWidget):
             "CENTER",
         )
 
-        # axis labels: bold text + pink-soft percentages (web .vertex / .vertex-pct)
+        # Use the same axis colors as the personal ring and peer histogram.
+        axis_colors = {"aim":theme.ACCENT, "speed":theme.PURPLE, "reading":theme.AQUA}
         for axis in ("aim", "speed", "reading"):
             vx, vy = self._VERTICES[axis]
             lx, ly = cx + vx * radius * 1.20, cy + vy * radius * 1.20
@@ -373,7 +367,7 @@ class RadarChart(QWidget):
                 pct_rect = QRectF(lx, ly - 1, 70, 16)
                 pct_align = Qt.AlignmentFlag.AlignLeft
             painter.setFont(self._font(10))
-            painter.setPen(QColor(theme.PINK_SOFT))
+            painter.setPen(QColor(axis_colors[axis]))
             painter.drawText(pct_rect, pct_align, percent)
         painter.end()
 
@@ -481,28 +475,32 @@ class LineChart(QWidget):
         self.update()
 
     def _accent(self) -> QColor:
-        return QColor(theme.BLUE if self._color == "blue" else theme.PINK)
+        return QColor(theme.BLUE if self._color == "blue" else theme.ACCENT)
 
     def _plot_rect(self) -> QRectF:
-        return QRectF(48, 12, max(40, self.width() - 64), max(40, self.height() - 40))
+        biggest = max((abs(value) for _, value in self._points), default=0)
+        left = 66 if biggest >= 100000 else 48
+        return QRectF(left, 10, max(40, self.width() - left - 12), max(40, self.height() - 36))
 
-    def _range(self) -> tuple[float, float]:
+    def _range(self) -> tuple[float, float, int]:
         values = [value for _, value in self._points]
         low, high = min(values), max(values)
-        span = high - low or 1.0
-        # monthly chart leaves a little head/foot room (web 15% padding)
-        pad = 0.15 if self._area else 0.0
-        if pad:
-            low = max(0.0, low - span * pad)
-            high = high + span * pad
-        return low, high
+        raw = max(1, (high-low) / 3)
+        scale = 10 ** math.floor(math.log10(raw))
+        interval = next(n * scale for n in (1, 2, 5, 10) if n * scale >= raw)
+        first = math.floor(low / interval) * interval
+        last = math.ceil(high / interval) * interval
+        if first == last:
+            first, last = max(0, first-interval), last+interval
+        steps = int((last-first) / interval)
+        return first, last, steps
 
     def _coords(self) -> list[QPointF]:
         points = self._points
         rect = self._plot_rect()
         if len(points) < 2:
             return []
-        low, high = self._range()
+        low, high, _ = self._range()
         span = high - low or 1.0
         coords = []
         for index, (_, value) in enumerate(points):
@@ -526,24 +524,23 @@ class LineChart(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("无数据"))
             painter.end()
             return
-        low, high = self._range()
+        low, high, steps = self._range()
         tick_font = QFont("Segoe UI")
-        tick_font.setPixelSize(9)
-        for step in range(4):
-            y = rect.top() + rect.height() * step / 3
-            painter.setPen(QPen(QColor(theme.GRID), 1))
+        tick_font.setPixelSize(11)
+        for step in range(steps + 1):
+            y = rect.top() + rect.height() * step / steps
+            painter.setPen(QPen(QColor(theme.GRID), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
-            tick = low + (high - low) * (step / 3 if self._invert_y else 1 - step / 3)
+            tick = low + (high - low) * (step / steps if self._invert_y else 1 - step / steps)
+            if self._invert_y and tick < 1:
+                continue
             painter.setPen(QColor(theme.TICK))
             painter.setFont(tick_font)
             painter.drawText(
                 QRectF(0, y - 7, rect.left() - 6, 14),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{tick:,.0f}",
+                ("#" if self._invert_y else "") + f"{tick:,.0f}",
             )
-        # left axis line
-        painter.setPen(QPen(QColor(theme.AXIS), 1))
-        painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.left(), rect.bottom()))
 
         coords = self._coords()
         accent = self._accent()
@@ -554,28 +551,34 @@ class LineChart(QWidget):
                 area.lineTo(point)
             area.lineTo(QPointF(coords[-1].x(), rect.bottom()))
             area.closeSubpath()
+            gradient = QLinearGradient(0, rect.top(), 0, rect.bottom())
             fill = QColor(accent)
-            fill.setAlphaF(0.12)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(fill)
-            painter.drawPath(area)
+            fill.setAlphaF(0.29)
+            gradient.setColorAt(0, fill)
+            fill.setAlphaF(0.01)
+            gradient.setColorAt(1, fill)
+            painter.fillPath(area, gradient)
 
-        painter.setPen(QPen(accent, 2))
+        painter.setPen(QPen(accent, 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for index in range(1, len(coords)):
-            painter.drawLine(coords[index - 1], coords[index])
+        painter.drawPolyline(coords)
         painter.setPen(Qt.PenStyle.NoPen)
+        halo = QColor(accent)
+        halo.setAlphaF(.23)
+        endpoint = coords[self._hover] if 0 <= self._hover < len(coords) else coords[-1]
+        painter.setBrush(halo)
+        painter.drawEllipse(endpoint, 8, 8)
         painter.setBrush(accent)
-        for point in coords:
-            painter.drawEllipse(point, 2.8, 2.8)
+        painter.setPen(QPen(QColor(theme.PANEL), 1.5))
+        painter.drawEllipse(endpoint, 4.5, 4.5)
         if 0 <= self._hover < len(coords):
             point = coords[self._hover]
             painter.setPen(QPen(QColor(theme.PINK), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(point.x(), rect.top()), QPointF(point.x(), rect.bottom()))
 
-        # x labels (max ~6)
         count = len(self._points)
-        stride = max(1, math.ceil(count / 6))
+        ticks = min(count - 1, max(1, min(5, int(rect.width() / 86))))
         painter.setFont(tick_font)
         painter.setPen(QColor(theme.TICK))
 
@@ -590,10 +593,10 @@ class LineChart(QWidget):
                 text,
             )
 
-        for index in range(0, count, stride):
-            draw_x_label(coords[index].x(), self._points[index][0])
-        if (count - 1) % stride:
-            draw_x_label(coords[-1].x(), self._points[-1][0])
+        for step in range(ticks + 1):
+            index = round((count - 1) * step / ticks)
+            text = self._points[index][0]
+            draw_x_label(coords[index].x(), text[5:].replace("-", "/") if self._invert_y else text)
         painter.end()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802

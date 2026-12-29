@@ -176,19 +176,6 @@ button:disabled { cursor: not-allowed; opacity: .6; }
   font-size: 0.98rem;
   letter-spacing: 0.01em;
 }
-.badge {
-  font-size: 0.64rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--muted);
-  white-space: nowrap;
-}
-.badge.a { color: var(--green); border-color: rgba(126, 231, 135, 0.35); }
-.badge.b { color: var(--yellow); border-color: rgba(255, 209, 102, 0.35); }
-
 /* loading / error ------------------------------------------------------- */
 .loading {
   max-width: 620px;
@@ -287,29 +274,6 @@ button:disabled { cursor: not-allowed; opacity: .6; }
 
 /* player card ----------------------------------------------------------- */
 .dashboard { display: flex; flex-direction: column; gap: 14px; }
-.player-card {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 22px;
-}
-.avatar {
-  width: 58px;
-  height: 58px;
-  border-radius: 16px;
-  display: grid;
-  place-items: center;
-  font-weight: 800;
-  font-size: 1.35rem;
-  color: #1a0b13;
-  background: linear-gradient(135deg, var(--pink), var(--pink-soft));
-  overflow: hidden;
-  flex: 0 0 auto;
-}
-.avatar img { width: 100%; height: 100%; object-fit: cover; }
-.player-id { flex: 1 1 220px; min-width: 0; }
-.player-name-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .icon-btn {
   flex: 0 0 auto;
   width: 26px;
@@ -327,11 +291,7 @@ button:disabled { cursor: not-allowed; opacity: .6; }
   transition: color 0.15s ease, border-color 0.15s ease, transform 0.3s ease;
 }
 .icon-btn:hover { color: var(--text); border-color: var(--pink); }
-.icon-btn.spinning { animation: spin 0.9s linear infinite; color: var(--pink); }
-.icon-btn:disabled { opacity: 0.55; cursor: progress; }
-@keyframes spin { to { transform: rotate(360deg); } }
 
-/* tags ------------------------------------------------------------------ */
 .tag-bars {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -371,23 +331,6 @@ button:disabled { cursor: not-allowed; opacity: .6; }
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.player-name {
-  font-size: clamp(1.25rem, 2.4vw, 1.7rem);
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.player-sub { color: var(--muted); font-size: 0.82rem; }
-.player-pp { text-align: right; margin-left: auto; }
-.player-score {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.player-score .player-pp { margin-left: 0; }
 button.small { padding: 6px 12px; font-size: 0.78rem; border-radius: 8px; }
 .head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .pill-row { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -442,27 +385,6 @@ body:has(dialog[open]) { overflow: hidden; }
 .modal h4, .modal legend { margin: 0; font-size: .88rem; font-weight: 700; }
 .modal fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 #mod-hint, #setup-api-msg { overflow-wrap: anywhere; }
-#api-badge { margin-left: 10px; }
-.pp-value {
-  font-size: clamp(1.8rem, 4vw, 2.6rem);
-  font-weight: 800;
-  line-height: 1;
-  letter-spacing: -0.04em;
-  color: var(--pink-soft);
-}
-.pp-label { color: var(--muted); font-size: 0.68rem; letter-spacing: 0.12em; text-transform: uppercase; }
-.recon {
-  padding: 6px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 0.72rem;
-  white-space: nowrap;
-}
-.recon.ok { color: var(--green); border-color: rgba(126, 231, 135, 0.35); }
-.recon.warn { color: var(--yellow); border-color: rgba(255, 209, 102, 0.35); }
-
-/* metrics --------------------------------------------------------------- */
 .metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
@@ -487,19 +409,14 @@ body:has(dialog[open]) { overflow: hidden; }
 .radar-card { grid-column: span 12; }
 .mods-card { grid-column: span 12; }
 .tags-card { grid-column: span 12; }
-.monthly-card { grid-column: span 12; }
-.trend-card { grid-column: span 12; }
 .dist-card { grid-column: span 12; }
 
 /* radar ----------------------------------------------------------------- */
-.radar { width: 100%; min-height: 300px; display: grid; place-items: center; }
-.radar svg { width: 100%; max-width: 380px; height: auto; overflow: visible; }
 .skill3 { width: 100%; min-height: 300px; display: grid; place-items: center; }
 .skill3 svg { width: 100%; max-width: 380px; height: auto; overflow: visible; }
 .skill3 .vertex { font-size: 11px; font-weight: 700; fill: var(--text); }
-.skill3 .vertex-pct { font-size: 10px; fill: var(--pink-soft); }
+.skill3 .vertex-pct { font-size: 10px; }
 .skill3 .center-label { font-size: 9px; fill: var(--muted); letter-spacing: 0.08em; }
-.skill3 .offset-label { font-size: 10px; fill: var(--blue); }
 
 /* full-width radar: chart left, legend + note right */
 .radar-body {
@@ -511,17 +428,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .radar-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .radar-side .skill-legend { grid-template-columns: 1fr; margin: 0; }
 .radar-side .skill-legend .item { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.radar-side .skill-legend .k { display: flex; align-items: baseline; gap: 6px; }
-.radar-side .skill-legend .axis {
-  color: var(--text);
-  font-size: 0.9rem;
-  font-weight: 750;
-  letter-spacing: 0.01em;
-}
-.radar-side .skill-legend .pp { color: var(--muted); font-size: 0.7rem; font-weight: 500; }
-.radar-side .skill-legend .v { font-size: 0.9rem; font-weight: 750; color: var(--text); }
 
-/* mods: two panels side by side in one full-width row */
 .mods-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -538,34 +445,12 @@ body:has(dialog[open]) { overflow: hidden; }
 }
 .mods-panel .bar-row { grid-template-columns: 96px minmax(0, 1fr) 48px; }
 
-.archetype {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
-  margin: 2px 0 8px;
-  border-radius: 12px;
-  background: rgba(255, 102, 170, 0.07);
-  border: 1px solid rgba(255, 102, 170, 0.18);
-}
 .skill-legend {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   margin: 0 0 10px;
 }
-.skill-legend .item {
-  padding: 7px 8px;
-  border-radius: 9px;
-  background: rgba(10, 12, 18, 0.55);
-  border: 1px solid rgba(39, 43, 58, 0.6);
-}
-.skill-legend .k { color: var(--muted); font-size: 0.64rem; letter-spacing: 0.04em; }
-.skill-legend .v { font-weight: 750; font-size: 0.84rem; }
-.archetype .label { font-weight: 800; color: var(--pink-soft); }
-.archetype .conf { color: var(--muted); font-size: 0.76rem; }
-
 /* bars ------------------------------------------------------------------ */
 .bars { display: flex; flex-direction: column; gap: 10px; }
 .bar-row { display: grid; grid-template-columns: 58px 1fr 42px; gap: 8px; align-items: center; }
@@ -705,22 +590,17 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   #mod-result-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .radar-card { grid-column: span 12; }
   .mods-card { grid-column: span 12; }
-  .tags-card, .monthly-card, .trend-card, .dist-card { grid-column: span 12; }
+  .tags-card, .dist-card { grid-column: span 12; }
   .radar-body { grid-template-columns: 1fr; }
   .mods-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 760px) {
   .topbar { gap: 10px; padding: 12px 14px; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mods-card, .trend-card { grid-column: span 12; }
+  .mods-card { grid-column: span 12; }
   .tag-bars { grid-template-columns: 1fr; }
   .dist-grid { grid-template-columns: 1fr; }
   .mod-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .player-score { width: 100%; justify-content: space-between; }
-  .player-card { gap: 12px; }
-  .player-id { flex-basis: calc(100% - 72px); }
-  .player-pp { flex: 1 1 100%; margin-left: 0; text-align: left; }
-  .recon { flex: 0 0 100%; margin-left: 0; text-align: center; }
   .card { padding: 14px; }
   .card-head { flex-wrap: wrap; }
 }

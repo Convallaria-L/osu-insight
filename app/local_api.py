@@ -15,6 +15,7 @@ import uuid
 from app import jobs as job_runner
 from app import services
 from app import setup as setup_state
+from app.comparison import ComparisonTasks
 from app.config import save_settings, settings
 from app.db import Database
 from app.services import ServiceError
@@ -28,6 +29,7 @@ class LocalApi:
         self.db = Database(database_path or self.settings.database_path)
         self.db.init()
         self.db.mark_stale_jobs()
+        self.comparisons = ComparisonTasks(self.db, settings)
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ basics

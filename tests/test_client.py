@@ -309,3 +309,30 @@ def test_fetch_missing_attributes_fills_only_bridge_gaps():
     assert bundle.attributes[(2, "HD")]["star_rating"] == 4.0
     assert (3, "NM") in bundle.attributes
     assert len(db.saved) == 2
+
+
+def test_global_and_country_performance_ranking_parameters():
+    calls = []
+
+    def handler(req):
+        if req.url.path == "/oauth/token":
+            return httpx.Response(200, json={"access_token": "t", "expires_in": 86400})
+        assert req.url.path == "/api/v2/rankings/osu/performance"
+        calls.append(dict(req.url.params))
+        return httpx.Response(200, json={"ranking": [{"global_rank": 13570}]})
+
+    async def run():
+        settings = Settings(osu_client_id="id", osu_client_secret="secret", rate_limit_per_minute=6000)
+        client = OsuClient(settings)
+        await client._http.aclose()
+        client._http = httpx.AsyncClient(
+            base_url="https://osu.ppy.sh", transport=httpx.MockTransport(handler)
+        )
+        try:
+            await client.get_performance_ranking(200)
+            assert await client.get_performance_ranking(3, "CN") == [{"global_rank": 13570}]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert calls == [{"cursor[page]":"200"}, {"cursor[page]":"3", "country":"CN"}]

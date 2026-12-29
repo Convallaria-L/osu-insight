@@ -116,6 +116,7 @@ def site(tmp_path, monkeypatch, browser):
             time.sleep(0.02)
         page = browser.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
         errors = []
+        page.route("https://**", lambda route: route.abort())
         page.on("pageerror", lambda error: errors.append(error))
         page.set_default_timeout(6000)
         try:
@@ -298,3 +299,102 @@ def test_web_filters_keep_rows_and_local_error_keeps_log(site):
     assert not page.is_visible("#error-details pre")
     page.click("#error-details summary")
     assert page.locator("#error-details pre").text_content() == "test log " * 200
+
+
+def test_web_peer_distribution_named_player_and_mobile_layout(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector(".distribution")
+    assert page.locator(".distribution").count() == 3
+    assert page.get_attribute('[data-compare="peers"]', "aria-pressed") == "true"
+    assert page.get_attribute('[data-unit="pp"]', "aria-pressed") == "true"
+    assert "100/100" in page.inner_text("#comparison-info")
+    assert not page.is_visible("#compare-online")
+    skills = page.inner_text("#mix-display")
+    page.locator(".distribution").first.focus()
+    page.keyboard.press("ArrowRight")
+    assert "人" in page.inner_text(".comparison-line.aim .graph-tip")
+    page.click('[data-unit="shares"]')
+    assert page.inner_text(".comparison-line.aim strong") == "39.17%"
+    for width in (1280, 768, 540, 390, 320):
+        page.set_viewport_size({"width":width,"height":800})
+        assert page.evaluate("document.body.scrollWidth") == width
+        page.click('[data-unit="pp"]')
+        page.click('[data-unit="shares"]')
+        assert page.evaluate("""() => {
+          const line = document.querySelector('.comparison-line.aim');
+          const cell = line.querySelector('strong').getBoundingClientRect();
+          const label = document.querySelector('.comparison-line.legend span:nth-child(3)').getBoundingClientRect();
+          const axis = line.querySelector('b').getBoundingClientRect();
+          const modes = document.querySelector('#mix-mode');
+          return Math.abs(cell.right-label.right)<2 && Math.abs(cell.y-axis.y)<4 &&
+            modes.clientHeight < 48 && modes.scrollWidth <= modes.clientWidth;
+        }""")
+    page.click("#compare-details summary")
+    page.wait_for_selector("#compare-details button:has-text('Sample_100')")
+    page.click("#compare-details button:has-text('Sample_100')")
+    page.wait_for_selector("#comparison-info:has-text('Sample_100')")
+    assert page.input_value("#compare-choices") == "100"
+    page.wait_for_selector("#compare-choices option[value='1']", state="attached")
+    page.select_option("#compare-choices", "1")
+    page.wait_for_selector(".comparison-bars")
+    assert "Sora" in page.inner_text("#comparison-info")
+    assert page.inner_text("#mix-display") == skills
+    assert not page.is_visible("#compare-name")
+    page.click("#comparison-close")
+    assert not page.is_visible("#comparison-body")
+    page.click('[data-compare="peers"]')
+    page.wait_for_selector(".distribution")
+    page.click('[data-period="30"]')
+    assert page.get_attribute('[data-period="30"]', "aria-pressed") == "true"
+    page.fill("#map-search", "no match")
+    page.click('th[data-sort="pp"]')
+    pick = page.locator(".highlight").first
+    title = pick.locator(".track-name b").inner_text()
+    pick.click()
+    assert page.input_value("#map-search") == ""
+    assert page.inner_text("#top-table tr.highlighted .map-title") == title
+
+
+def test_web_cached_named_compare_and_wrong_target(site):
+    page = site.page
+    page.click("#demo-btn")
+    page.wait_for_selector(".distribution")
+    data = analyze(load_demo_bundle(), engine_version="test", algorithm_epoch="test", demo=True)
+    data["meta"].update(demo=False, source="api")
+    data["skills3"].pop("proxy", None)
+    data["top_plays"] = []
+    for uid,name in [(33,"User1"),(34,"User2")]:
+        data["user"].update(username=name,id=uid,avatar_url=None,cover_url=None,global_rank=uid)
+        data["career"]["global_rank"] = uid
+        app.state.db.upsert_user(data["user"])
+        app.state.db.save_analysis(uid, "profile", "test", data)
+    app.state.client.update_credentials("123", "test-secret")
+    page.reload()
+    page.wait_for_selector(".distribution")
+    page.goto(site.base + "/#/player?user=User1")
+    page.wait_for_selector("#player-name:has-text('User1')")
+    page.wait_for_selector("#compare-online:visible")
+    assert "1/100" in page.inner_text("#comparison-info")
+    app.state.client.update_credentials("", "")
+    page.click('[data-compare="player"]')
+    page.fill("#compare-name","@User1")
+    page.press("#compare-name","Enter")
+    page.wait_for_selector("#compare-status:has-text('当前玩家')")
+    assert not page.is_visible("#compare-online")
+    page.fill("#compare-name","https://osu.ppy.sh/users/34/osu")
+    page.click("#compare-go")
+    page.wait_for_selector(".comparison-bars")
+    assert "User2" in page.inner_text("#comparison-info")
+    page.fill("#compare-name","NotSaved")
+    assert not page.locator(".comparison-bars").count()
+    page.press("#compare-name","Enter")
+    page.wait_for_selector("#compare-online:visible")
+    page.click("#compare-online")
+    page.wait_for_selector("#compare-bind:visible")
+    page.click("#compare-bind")
+    assert page.is_visible("#setup-modal")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    page.wait_for_selector('[data-compare="peers"][aria-pressed="true"]')
+    assert page.inner_text("#player-name") == "User1"

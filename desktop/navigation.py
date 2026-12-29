@@ -2,32 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
-from urllib.parse import unquote
 
+from app.osu.identity import player_name
 
-def player_name(text: str) -> str:
-    """Accept a display name, ID, @handle or an osu! profile URL."""
-    text = text.strip()
-    profile = re.fullmatch(
-        r"(?:https?://)?osu\.ppy\.sh/(?:users|u)/([^/?#]+)(?:/[^?#]*)?(?:[?#].*)?",
-        text,
-        re.I,
-    )
-    name = unquote(profile[1]) if profile else text
-    name = name.lstrip("@").strip()
-    if (
-        not name
-        or len(name) > 64
-        or name in {".", ".."}
-        or re.search(r"[/\\?#:@\x00-\x1f]", name)
-        or (name.isdigit() and (not name.isascii() or int(name) > 2**63 - 1))
-    ):
-        return ""
-    return name
+__all__ = ["AnalysisTask", "player_name"]
 
 
 @dataclass

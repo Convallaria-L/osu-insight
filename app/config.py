@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.3.0"
 
 
 def _default_root() -> Path:
@@ -27,6 +27,8 @@ def _default_root() -> Path:
 
 
 ROOT = _default_root().resolve()
+# A source checkout keeps its shipped assets when the writable data directory changes.
+ASSET_ROOT = ROOT if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 SETTINGS_FILE = ROOT / "settings.json"
 
 

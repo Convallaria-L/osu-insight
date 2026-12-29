@@ -164,6 +164,14 @@ CREATE TABLE IF NOT EXISTS analyses (
 CREATE INDEX IF NOT EXISTS idx_analyses_lookup
     ON analyses(user_id, kind, created_at DESC);
 
+-- Minimal snapshots collected by an explicit skill comparison. A partial
+-- lookup must never replace a player's full profile or update their history.
+CREATE TABLE IF NOT EXISTS skill_references (
+    user_id         INTEGER PRIMARY KEY,
+    payload_json    TEXT NOT NULL,
+    fetched_at      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     id              TEXT PRIMARY KEY,              -- uuid
     kind            TEXT    NOT NULL,              -- analyze_player | prefetch_maps | ...

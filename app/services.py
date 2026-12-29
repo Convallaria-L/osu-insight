@@ -11,7 +11,7 @@ from pathlib import Path
 from app import setup as setup_state
 from app.analysis import mod_filter
 from app.bridge import bridge_available
-from app.config import APP_VERSION, ROOT, settings
+from app.config import APP_VERSION, ASSET_ROOT, ROOT, settings
 from app.db import Database
 from app.demo import DEMO_USER_ID
 
@@ -77,7 +77,7 @@ def meta(db: Database, api_configured: bool) -> dict:
         "home": str(ROOT),
         "frozen": bool(getattr(__import__("sys"), "frozen", False)),
         "engine_ready": bridge_available(),
-        "demo_available": (ROOT / "demo" / "bundle.json").exists(),
+        "demo_available": (ASSET_ROOT / "demo" / "bundle.json").exists(),
         "local_available": LOCAL_INDEX.exists()
         or LOCAL_PLAYERS_DIR.exists()
         or LOCAL_OFFICIAL.exists()
@@ -99,6 +99,7 @@ def meta(db: Database, api_configured: bool) -> dict:
             "beatmap_attributes",
             "skills",
             "archetype",
+            "skill_comparisons",
         ],
         "db": str(settings.database_path),
     }
@@ -214,7 +215,7 @@ def local_plan(mode: str, player: str | None = None) -> dict:
     return {"cached": cached, "fresh": fresh and not rescan, "problem": problem, "rescan": rescan}
 
 
-def local_payload(mode: str, player: str | None = None) -> dict:
+def local_payload(mode: str, player: str | None = None, *, refresh_tags: bool = True) -> dict:
     path = _local_path(mode, player)
     if not path.is_file():
         raise ServiceError("没有对应的本地成绩，请重新分析。", 404)
@@ -225,7 +226,7 @@ def local_payload(mode: str, player: str | None = None) -> dict:
     except (OSError, ValueError) as exc:
         raise ServiceError("本地缓存无法读取，请重试以重新分析。", 409) from exc
     payload.setdefault("meta", {})["mode"] = mode
-    return _refresh_tag_fields(payload)
+    return _refresh_tag_fields(payload) if refresh_tags else payload
 
 
 def local_plays(mode: str, player: str | None = None) -> list[dict] | None:
